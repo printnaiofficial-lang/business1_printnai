@@ -1,0 +1,49 @@
+# Environment secrets
+.env
+.env.*
+!.env.example
+# Environment secrets
+.env
+.env.*
+!.env.example
+**/.env1
+
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Uploaded customer documents
+server/uploads/
+
+# Logs
+*.log
+logs/
+
+# Local configuration
+*.local
+
+# Private keys and certificates
+*.pem
+*.key
+
+# Test and coverage output
+coverage/
+
+# Temporary files
+*.tmp
+*.bak
+
+# Editor settings
+.vscode/
+
+
+# Unnecessary empty file
+/type
+
+# All uploaded customer documents
+**/uploads/
+
+# Backup files
+*.backup

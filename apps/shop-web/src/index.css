@@ -1,0 +1,131 @@
+:root {
+  font-family: Inter, "Segoe UI", Roboto, sans-serif;
+  color: #172033;
+  background: #f5f7fb;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  --primary: #0f9f78;
+  --primary-light: #e7f7f1;
+  --text: #172033;
+  --muted: #64748b;
+  --border: #e5eaf0;
+  --surface: #ffffff;
+  --background: #f5f7fb;
+  --danger: #dc4545;
+  --warning: #e9a23b;
+  --success: #159b65;
+  --radius: 12px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  min-width: 320px;
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+  background: var(--background);
+  color: var(--text);
+}
+
+#root {
+  width: 100%;
+  min-height: 100vh;
+  margin: 0;
+  display: block;
+  text-align: left;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+h1,
+h2,
+h3,
+p {
+  margin-top: 0;
+}
+
+h1,
+h2,
+h3 {
+  color: var(--text);
+}
+
+/* Print specifications and summary */
+.print-summary {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  margin-top: 12px;
+  width: 100%;
+}
+
+.print-summary h3 {
+  font-size: 14px;
+  font-weight: 700;
+  margin-bottom: 10px;
+  color: var(--text);
+}
+
+.print-summary-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: 24px;
+  row-gap: 8px;
+  width: 100%;
+}
+
+.print-summary-grid>div {
+  min-width: 0;
+}
+
+.print-summary-grid p {
+  margin: 5px 0;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* Responsive layout */
+@media (max-width: 768px) {
+  body {
+    font-size: 14px;
+  }
+
+  .print-summary-grid {
+    column-gap: 12px;
+  }
+
+  .print-summary-grid p {
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 380px) {
+  .print-summary-grid {
+    grid-template-columns: 1fr;
+    row-gap: 2px;
+  }
+}
