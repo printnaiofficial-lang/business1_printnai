@@ -48,7 +48,6 @@
     "is-promise": "^4.0.0",
     "leaflet": "^1.9.4",
     "lightningcss": "^1.33.0",
-    "lightningcss-win32-x64-msvc": "^1.33.0",
     "math-intrinsics": "^1.1.0",
     "media-typer": "^1.1.1",
     "merge-descriptors": "^2.0.0",
