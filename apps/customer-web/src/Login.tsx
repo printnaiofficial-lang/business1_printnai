@@ -1,15 +1,19 @@
 import { useEffect, useState } from "react";
-import { login } from "./api";
+import { API_BASE_URL, login, registerCustomer } from "./api";
 
 type LoginProps = {
     onAuthenticated?: () => void;
 };
 
 function Login({ onAuthenticated }: LoginProps) {
+    const [isRegistering, setIsRegistering] = useState(false);
+    const [name, setName] = useState("");
     const [email, setEmail] = useState("");
     const [password, setPassword] = useState("");
+    const [confirmPassword, setConfirmPassword] = useState("");
 
     const [message, setMessage] = useState("");
+    const [successMessage, setSuccessMessage] = useState("");
     const [loading, setLoading] = useState(false);
 
     // Important:
@@ -36,7 +40,7 @@ function Login({ onAuthenticated }: LoginProps) {
 
             try {
                 const response = await fetch(
-                    "http://localhost:5000/api/auth/me",
+                    `${API_BASE_URL}/api/auth/me`,
                     {
                         method: "GET",
                         headers: {
@@ -49,12 +53,7 @@ function Login({ onAuthenticated }: LoginProps) {
                     throw new Error("Session expired");
                 }
 
-                const data = await response.json();
-
-                console.log(
-                    "Existing session:",
-                    data
-                );
+                await response.json();
 
                 setLoggedIn(true);
                 onAuthenticated?.();
@@ -90,6 +89,7 @@ function Login({ onAuthenticated }: LoginProps) {
         try {
             setLoading(true);
             setMessage("");
+            setSuccessMessage("");
 
             const data = await login(
                 email,
@@ -119,64 +119,62 @@ function Login({ onAuthenticated }: LoginProps) {
         }
     }
 
-    // ============================================================
-    // LOGOUT
-    // ============================================================
-
-    function handleLogout() {
-        console.log("Logging out...");
-
-        // Delete saved authentication token
-        localStorage.removeItem(
-            "printnai_token"
-        );
-
-        // Clear login state
-        setLoggedIn(false);
-
-        // Clear login form
-        setEmail("");
-        setPassword("");
-
-        // Clear message
+    async function handleRegister(e: React.FormEvent) {
+        e.preventDefault();
         setMessage("");
+        setSuccessMessage("");
 
-        // Force browser back to login state
-        window.location.href = "/";
+        const normalizedName = name.trim();
+        const normalizedEmail = email.trim().toLowerCase();
+
+        if (!normalizedName) {
+            setMessage("Enter your name to create an account.");
+            return;
+        }
+        if (password.length < 8) {
+            setMessage("Your password must be at least 8 characters.");
+            return;
+        }
+        if (password !== confirmPassword) {
+            setMessage("The passwords do not match.");
+            return;
+        }
+
+        try {
+            setLoading(true);
+            await registerCustomer(normalizedName, normalizedEmail, password);
+            setIsRegistering(false);
+            setName("");
+            setPassword("");
+            setConfirmPassword("");
+            setSuccessMessage(
+                "Account created. Your email has not been verified. Sign in to continue."
+            );
+        } catch (error) {
+            setMessage(
+                error instanceof Error
+                    ? error.message
+                    : "Account creation failed. Please try again."
+            );
+        } finally {
+            setLoading(false);
+        }
     }
 
-    // ============================================================
-    // CHECKING SESSION
-    // ============================================================
-
-    if (checkingSession) {
-        return (
-            <div
-                style={{
-                    maxWidth: 420,
-                    margin: "100px auto",
-                    padding: 24,
-                    textAlign: "center",
-                    fontFamily:
-                        "Arial, sans-serif",
-                }}
-            >
-                <h2>
-                    Checking session...
-                </h2>
-
-                <p>
-                    Please wait.
-                </p>
-            </div>
-        );
+    function switchForm() {
+        if (loading) return;
+        setIsRegistering((current) => !current);
+        setMessage("");
+        setSuccessMessage("");
+        setPassword("");
+        setConfirmPassword("");
     }
 
     // ============================================================
     // LOGGED IN
     // ============================================================
 
-    if (loggedIn) {
+    if (checkingSession || loggedIn) {
         return null;
     }
 
@@ -194,27 +192,41 @@ function Login({ onAuthenticated }: LoginProps) {
                     "Arial, sans-serif",
             }}
         >
-            <h1>
-                Welcome to PrintNAI
-            </h1>
+            <h1>{isRegistering ? "Create your account" : "Welcome to PrintNAI"}</h1>
 
-            <p>
-                Login to start printing.
-            </p>
+            <p>{isRegistering ? "Sign up to start printing." : "Login to start printing."}</p>
 
             <form
-                onSubmit={handleLogin}
+                onSubmit={isRegistering ? handleRegister : handleLogin}
             >
+                {isRegistering && (
+                    <input
+                        type="text"
+                        placeholder="Full name"
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                        autoComplete="name"
+                        maxLength={100}
+                        required
+                        disabled={loading}
+                        style={{
+                            width: "100%",
+                            padding: 12,
+                            marginBottom: 12,
+                            boxSizing: "border-box",
+                            border: "1px solid #CBD5E1",
+                            borderRadius: 8,
+                        }}
+                    />
+                )}
                 <input
                     type="email"
                     placeholder="Email"
                     value={email}
-                    onChange={(e) =>
-                        setEmail(
-                            e.target.value
-                        )
-                    }
+                    onChange={(e) => setEmail(e.target.value)}
+                    autoComplete="email"
                     required
+                    disabled={loading}
                     style={{
                         width: "100%",
                         padding: 12,
@@ -236,7 +248,10 @@ function Login({ onAuthenticated }: LoginProps) {
                             e.target.value
                         )
                     }
+                    autoComplete={isRegistering ? "new-password" : "current-password"}
+                    minLength={isRegistering ? 8 : undefined}
                     required
+                    disabled={loading}
                     style={{
                         width: "100%",
                         padding: 12,
@@ -248,6 +263,27 @@ function Login({ onAuthenticated }: LoginProps) {
                         borderRadius: 8,
                     }}
                 />
+
+                {isRegistering && (
+                    <input
+                        type="password"
+                        placeholder="Confirm password"
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        autoComplete="new-password"
+                        minLength={8}
+                        required
+                        disabled={loading}
+                        style={{
+                            width: "100%",
+                            padding: 12,
+                            marginBottom: 16,
+                            boxSizing: "border-box",
+                            border: "1px solid #CBD5E1",
+                            borderRadius: 8,
+                        }}
+                    />
+                )}
 
                 <button
                     type="submit"
@@ -269,19 +305,44 @@ function Login({ onAuthenticated }: LoginProps) {
                     }}
                 >
                     {loading
-                        ? "Logging in..."
-                        : "Login"}
+                        ? (isRegistering ? "Creating account..." : "Logging in...")
+                        : (isRegistering ? "Create account" : "Login")}
                 </button>
             </form>
 
+            <p style={{ marginTop: 16, textAlign: "center" }}>
+                {isRegistering ? "Already have an account? " : "New to PrintNAI? "}
+                <button
+                    type="button"
+                    onClick={switchForm}
+                    disabled={loading}
+                    style={{
+                        border: 0,
+                        padding: 0,
+                        background: "transparent",
+                        color: "#0F766E",
+                        cursor: loading ? "not-allowed" : "pointer",
+                        fontWeight: "bold",
+                    }}
+                >
+                    {isRegistering ? "Sign in" : "Create an account"}
+                </button>
+            </p>
+
             {message && (
                 <p
+                    role="alert"
                     style={{
                         marginTop: 16,
                         color: "#DC2626",
                     }}
                 >
                     {message}
+                </p>
+            )}
+            {successMessage && (
+                <p role="status" style={{ marginTop: 16, color: "#047857" }}>
+                    {successMessage}
                 </p>
             )}
         </div>

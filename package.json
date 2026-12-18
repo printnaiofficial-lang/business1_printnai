@@ -100,7 +100,7 @@
     "zod": "^4.6.2"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "npm run test --workspace=@printnai/server"
   },
   "keywords": [],
   "author": "",

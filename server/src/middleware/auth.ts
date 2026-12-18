@@ -1,20 +1,12 @@
 import { User } from "../models/User.js";
-import "dotenv/config";
 import { NextFunction, Request, Response } from "express";
-import jwt from "jsonwebtoken";
-import { verifyOwnerVerificationToken } from "../auth.js";
+import type { JwtPayload } from "jsonwebtoken";
+import {
+    verifyJwt,
+    verifyOwnerVerificationToken,
+} from "../auth.js";
 
-const JWT_SECRET: string = (() => {
-    const secret = process.env.JWT_SECRET;
-
-    if (!secret || secret.length < 32) {
-        throw new Error(
-            "JWT_SECRET must be configured with at least 32 characters"
-        );
-    }
-
-    return secret;
-})();
+const AUTH_QUERY_MAX_TIME_MS = 5000;
 
 export interface AuthRequest extends Request {
     user?: {
@@ -23,7 +15,54 @@ export interface AuthRequest extends Request {
     };
 }
 
-export function authenticate(
+interface AuthenticatedUser {
+    _id: { toString(): string };
+    role: string;
+    isActive: boolean;
+}
+
+type UserLookup = (userId: string) => Promise<AuthenticatedUser | null>;
+
+async function findAuthenticatedUser(
+    userId: string
+): Promise<AuthenticatedUser | null> {
+    return User.findById(userId)
+        .maxTimeMS(AUTH_QUERY_MAX_TIME_MS)
+        .select("role isActive");
+}
+
+export async function resolveAuthenticatedToken(
+    token: string,
+    findUser: UserLookup = findAuthenticatedUser
+): Promise<{ userId: string; role: string } | null> {
+    let decoded: string | JwtPayload;
+    try {
+        decoded = verifyJwt(token);
+    } catch {
+        return null;
+    }
+
+    if (
+        typeof decoded === "string" ||
+        typeof decoded.userId !== "string" ||
+        typeof decoded.role !== "string" ||
+        decoded.purpose !== undefined
+    ) {
+        return null;
+    }
+
+    const user = await findUser(decoded.userId);
+    if (!user || !user.isActive || user.role !== decoded.role) {
+        return null;
+    }
+
+    return {
+        userId: user._id.toString(),
+        role: user.role,
+    };
+}
+
+export async function authenticate(
     req: AuthRequest,
     res: Response,
     next: NextFunction
@@ -37,34 +76,26 @@ export function authenticate(
         });
     }
 
-    const token = authHeader.substring(7);
-
+    let user: { userId: string; role: string } | null;
     try {
-        const decoded = jwt.verify(token, JWT_SECRET);
+        user = await resolveAuthenticatedToken(authHeader.substring(7));
+    } catch (error) {
+        console.error("Authentication user lookup error:", error);
+        return res.status(500).json({
+            success: false,
+            message: "Unable to verify authentication",
+        });
+    }
 
-        if (
-            typeof decoded === "string" ||
-            typeof decoded.userId !== "string" ||
-            typeof decoded.role !== "string"
-        ) {
-            return res.status(401).json({
-                success: false,
-                message: "Invalid token payload",
-            });
-        }
-
-        req.user = {
-            userId: decoded.userId,
-            role: decoded.role,
-        };
-
-        next();
-    } catch {
+    if (!user) {
         return res.status(401).json({
             success: false,
             message: "Invalid or expired token",
         });
     }
+
+    req.user = user;
+    next();
 }
 
 export function requireOwnerVerification(
@@ -112,7 +143,8 @@ export async function requireAdmin(
         }
 
         const user = await User.findById(req.user.userId)
-            .select("role isActive");
+            .maxTimeMS(AUTH_QUERY_MAX_TIME_MS)
+            .select("role isActive email");
 
         if (!user || !user.isActive) {
             return res.status(403).json({
@@ -125,6 +157,16 @@ export async function requireAdmin(
             return res.status(403).json({
                 success: false,
                 message: "Admin access required",
+            });
+        }
+
+        const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+        const userEmail = user.email?.trim().toLowerCase();
+
+        if (!adminEmail || userEmail !== adminEmail) {
+            return res.status(403).json({
+                success: false,
+                message: "Access denied. Unauthorized admin account.",
             });
         }
 

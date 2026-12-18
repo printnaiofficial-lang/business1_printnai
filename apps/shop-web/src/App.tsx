@@ -10,11 +10,14 @@ import {
   useState,
 
 } from "react";
+import { io } from "socket.io-client";
 
 import "./App.css";
 
 
-const API_BASE = "http://localhost:5000";
+const API_BASE = (
+  import.meta.env.VITE_API_BASE_URL || "http://localhost:5000"
+).replace(/\/+$/, "");
 
 //* ============================================================*
 
@@ -111,6 +114,9 @@ interface Order {
   | "verified"
   | "rejected";
   paymentUtr?: string;
+  paymentMethod?: "upi_direct" | "razorpay";
+  paymentSubmittedAt?: string;
+  paymentRejectionReason?: string;
   createdAt?: string;
 
   updatedAt?: string;
@@ -913,9 +919,6 @@ function App() {
         );
 
         const previousIds = knownOrderIdsRef.current;
-        console.log("Previous order IDs:", previousIds);
-        console.log("Current order IDs:", [...currentIds]);
-
 
         if (previousIds === null) {
           // First load: remember existing orders without making a sound.
@@ -928,11 +931,7 @@ function App() {
           // Remember the latest order list before announcing.
           knownOrderIdsRef.current = currentIds;
 
-          console.log("New orders detected:", newOrders.length);
-
           if (newOrders.length > 0) {
-            console.log("New order detected:", newOrders[0]);
-
             if (!isSoundMutedRef.current) {
               void announceNewOrder(
                 newOrders[0].orderNumber,
@@ -1003,6 +1002,16 @@ function App() {
 
     loadOrders();
 
+  }, [loadOrders]);
+
+  useEffect(() => {
+    const token = localStorage.getItem("printnai_token");
+    if (!token) return;
+    const socket = io(API_BASE, { auth: { token }, withCredentials: false });
+    socket.on("connect", () => socket.emit("join:shop"));
+    socket.on("order:payment-claim-submitted", () => { void loadOrders(); });
+    socket.on("order:status-updated", () => { void loadOrders(); });
+    return () => { socket.disconnect(); };
   }, [loadOrders]);
 
   //* ==========================================================*
@@ -1490,10 +1499,11 @@ function App() {
     }
 
   };
-  const verifyPayment = async (orderId: string) => {
+  const verifyPayment = async (order: Order) => {
     try {
       setMessage("");
 
+      const orderId = getOrderId(order);
       if (!orderId) {
         throw new Error("Order ID is missing.");
       }
@@ -1506,6 +1516,29 @@ function App() {
 
       setUpdatingOrderId(orderId);
 
+      let verificationMethod: "customer_utr" | "manual_off_platform";
+      let evidenceReference: string;
+      if (order.paymentStatus === "pending_verification" || order.status === "payment_submitted") {
+        verificationMethod = "customer_utr";
+        evidenceReference = order.paymentUtr?.trim() ?? "";
+        if (!evidenceReference) {
+          throw new Error("The customer has not submitted a payment reference.");
+        }
+      } else {
+        verificationMethod = "manual_off_platform";
+        const reference = window.prompt(
+          "After confirming the payment in your merchant app or bank account, enter its transaction reference:",
+        );
+        if (reference === null) {
+          setUpdatingOrderId(null);
+          return;
+        }
+        evidenceReference = reference.trim();
+        if (evidenceReference.length < 4 || evidenceReference.length > 120) {
+          throw new Error("Enter a merchant transaction reference (4–120 characters).");
+        }
+      }
+
       const response = await fetch(
         `${API_BASE}/api/shops/orders/${encodeURIComponent(orderId)}/verify-payment`,
         {
@@ -1514,6 +1547,7 @@ function App() {
             Authorization: `Bearer ${token}`,
             "Content-Type": "application/json",
           },
+          body: JSON.stringify({ verificationMethod, evidenceReference }),
         }
       );
 
@@ -1534,6 +1568,35 @@ function App() {
           ? error.message
           : "Unable to verify payment."
       );
+    } finally {
+      setUpdatingOrderId(null);
+    }
+  };
+
+  const rejectUpiClaim = async (order: Order) => {
+    const orderId = getOrderId(order);
+    const utr = order.paymentUtr?.trim() ?? "";
+    if (!orderId || !utr) return;
+    const rejectionReason = window.prompt("Tell the customer why this UPI claim was rejected (5–500 characters):")?.trim();
+    if (!rejectionReason) return;
+    if (rejectionReason.length < 5 || rejectionReason.length > 500) {
+      setMessage("Enter a rejection reason between 5 and 500 characters.");
+      return;
+    }
+    try {
+      setUpdatingOrderId(orderId);
+      const token = localStorage.getItem("printnai_token");
+      const response = await fetch(`${API_BASE}/api/shops/orders/${encodeURIComponent(orderId)}/verify-payment`, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ verificationMethod: "reject_customer_utr", evidenceReference: utr, rejectionReason }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) throw new Error(data.message || "Unable to reject UPI claim.");
+      setMessage("UPI claim rejected. The customer can submit a new claim.");
+      await loadOrders();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Unable to reject UPI claim.");
     } finally {
       setUpdatingOrderId(null);
     }
@@ -1562,9 +1625,9 @@ function App() {
       if (
         !quotePrice.trim() ||
         !Number.isFinite(price) ||
-        price < 0
+        price < 1
       ) {
-        throw new Error("Enter a valid quotation price.");
+        throw new Error("Enter a valid quotation price of at least ₹1.");
       }
 
       // 4. Validate estimated printing time
@@ -2557,8 +2620,8 @@ function App() {
 
         <div className="order-action">
 
-          {(order.status === "awaiting_payment" ||
-            order.status === "payment_submitted") && (
+          {((order.status === "payment_submitted" && order.paymentStatus === "pending_verification") ||
+            (order.status === "awaiting_payment" && (!order.paymentMethod || order.paymentMethod === "upi_direct"))) && (
               <div className="payment-verification">
                 <h4>Payment Verification</h4>
 
@@ -2567,20 +2630,30 @@ function App() {
                 </p>
 
                 <p>
-                  Check your merchant UPI app or bank account and confirm
-                  that the payment has actually been received.
+                  Confirm the transaction in your merchant UPI app or bank
+                  account. A screenshot alone is not payment confirmation.
                 </p>
+
+                {order.paymentStatus === "pending_verification" && <>
+                  <p><strong>Customer UTR:</strong> <code>{order.paymentUtr || "Not provided"}</code></p>
+                  {order.paymentSubmittedAt && <p>Submitted: {new Date(order.paymentSubmittedAt).toLocaleString()}</p>}
+                </>}
 
                 <button
                   className="action-button accept"
                   type="button"
-                  disabled={isUpdating || !orderId}
-                  onClick={() => orderId && verifyPayment(orderId)}
+                  disabled={isUpdating || !orderId || (order.paymentMethod === "upi_direct" && order.paymentStatus === "not_submitted")}
+                  onClick={() => orderId && verifyPayment(order)}
                 >
                   {isUpdating
                     ? "Verifying..."
                     : "Confirm Payment Received"}
                 </button>
+                {order.paymentMethod === "upi_direct" && order.paymentStatus === "pending_verification" && (
+                  <button className="action-button reject" type="button" disabled={isUpdating || !orderId} onClick={() => void rejectUpiClaim(order)}>
+                    Reject UPI claim
+                  </button>
+                )}
               </div>
             )}
 
@@ -2611,7 +2684,7 @@ function App() {
                       Quoted price (₹)
                       <input
                         type="number"
-                        min="0"
+                        min="1"
                         step="0.01"
                         value={quotingOrderId === orderId ? quotePrice : ""}
                         onChange={(event) => {

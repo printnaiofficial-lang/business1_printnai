@@ -1,12 +1,32 @@
 import { Router } from "express";
+import mongoose from "mongoose";
 import { authenticate, type AuthRequest } from "../middleware/auth.js";
-import { Order } from "../models/Order.js";
-import { Shop } from "../models/Shop.js";
+import { Order, type IOrder } from "../models/Order.js";
+import { Shop, type IShop } from "../models/Shop.js";
 import { UploadedFile } from "../models/UploadedFile.js";
 import fs from "fs/promises";
 import path from "node:path";
+import { resolveSafeDocumentDeletionPath } from "../utils/safeDocumentPath.js";
+import {
+    findOrderInOwnedShop,
+    findShopOwnedByUser,
+    isShopOwner,
+} from "../utils/fileAuthorization.js";
+import { emitToAuthorizedOrderRoom } from "../utils/socketAuthorization.js";
+import {
+    isShopFulfillmentTarget,
+    isShopFulfillmentTransition,
+    requiresVerifiedPaymentForFulfillment,
+} from "../services/orderTransitions.js";
+import {
+    authenticatedUserKey,
+    createRateLimitMiddleware,
+} from "../utils/rateLimit.js";
 
 const router = Router();
+const shopOrderMutationRateLimit = createRateLimitMiddleware([
+    { limit: 30, windowMs: 60_000, key: authenticatedUserKey },
+]);
 
 function asIso(value: Date | string | null | undefined): string | null {
     if (!value) return null;
@@ -19,11 +39,14 @@ router.get("/orders", authenticate, async (req: AuthRequest, res) => {
         if (!req.user) {
             return res.status(401).json({ success: false, message: "Authentication required" });
         }
-        if (req.user.role !== "shop_owner" && req.user.role !== "shop_staff") {
+        if (!isShopOwner(req.user.role)) {
             return res.status(403).json({ success: false, message: "Shop access required" });
         }
 
-        const shop = await Shop.findOne({ owner_id: req.user.userId });
+        const shop = await findShopOwnedByUser<IShop>(
+            req.user.userId,
+            async (filter) => await Shop.findOne(filter),
+        );
         if (!shop) {
             return res.status(404).json({ success: false, message: "Shop not assigned" });
         }
@@ -48,6 +71,11 @@ router.get("/orders", authenticate, async (req: AuthRequest, res) => {
                 bwPages: order.bwPages,
                 pagesPerSide: order.pagesPerSide,
                 status: order.status,
+                paymentStatus: order.payment_status,
+                paymentUtr: order.payment_utr,
+                paymentMethod: order.payment_method ?? (order.razorpay_order_id ? "razorpay" : undefined),
+                paymentSubmittedAt: asIso(order.payment_submitted_at),
+                paymentRejectionReason: order.payment_rejection_reason,
                 finalPrice: order.final_price,
                 estimateStatus: order.estimate_status,
                 estimateNote: order.estimate_note,
@@ -66,27 +94,30 @@ router.get("/orders/:orderId/file", authenticate, async (req: AuthRequest, res) 
         if (!req.user) {
             return res.status(401).json({ success: false, message: "Authentication required" });
         }
-        if (req.user.role !== "shop_owner" && req.user.role !== "shop_staff") {
+        if (!isShopOwner(req.user.role)) {
             return res.status(403).json({ success: false, message: "Shop access required" });
         }
 
-        const shop = await Shop.findOne({ owner_id: req.user.userId });
-        if (!shop) {
-            return res.status(404).json({ success: false, message: "Shop not assigned" });
-        }
-
-        const order = await Order.findOne({ _id: String(req.params.orderId), shop_id: shop._id });
-        if (!order) {
+        const authorized = await findOrderInOwnedShop<IShop, IOrder>(
+            req.user.userId,
+            String(req.params.orderId),
+            async (filter) => await Shop.findOne(filter),
+            async (filter) => await Order.findOne(filter),
+        );
+        if ("reason" in authorized) {
+            if (authorized.reason === "shop_not_found") {
+                return res.status(404).json({ success: false, message: "Shop not assigned" });
+            }
             return res.status(404).json({ success: false, message: "Order not found or access denied" });
         }
+        const { order } = authorized;
         if (!order.file_path) {
             return res.status(404).json({ success: false, message: "Document file is no longer available" });
         }
 
-        console.log(`Shop ${shop._id} downloading document for order ${order._id}`);
         return res.download(order.file_path, order.file_name);
     } catch (error) {
-        console.error("Download order file error:", error);
+        console.error("Download order file error");
         return res.status(500).json({ success: false, message: "Failed to download document" });
     }
 });
@@ -131,29 +162,25 @@ async function deleteOrderDocument(order: any): Promise<boolean> {
         if (otherOrdersUsingFileId > 0) fileIsShared = true;
 
         if (filePath && !fileIsShared) {
-            const absolutePath = path.isAbsolute(filePath)
-                ? path.resolve(filePath)
-                : path.resolve(process.cwd(), "uploads", filePath);
-            try {
-                await fs.unlink(absolutePath);
-                console.log(`Document deleted: ${absolutePath}`);
-            } catch (error: any) {
-                if (error?.code === "ENOENT") {
-                    console.log(`Document already missing: ${absolutePath}`);
-                } else {
-                    console.error("Physical document deletion error:", error);
-                    return false;
+            const safeDeletionPath =
+                await resolveSafeDocumentDeletionPath(
+                    filePath,
+                    path.resolve(process.cwd(), "uploads"),
+                );
+            if (safeDeletionPath) {
+                try {
+                    await fs.unlink(safeDeletionPath);
+                } catch (error: any) {
+                    if (error?.code !== "ENOENT") {
+                        console.error("Physical document deletion error");
+                        return false;
+                    }
                 }
             }
-        } else if (filePath && fileIsShared) {
-            console.log(`Physical file retained because another order references it: ${filePath}`);
         }
 
         if (fileId && otherOrdersUsingFileId === 0 && !fileIsShared) {
             await UploadedFile.deleteOne({ _id: fileId });
-            console.log(`UploadedFile record deleted: ${fileId}`);
-        } else if (fileId) {
-            console.log(`UploadedFile record retained because it is still referenced: ${fileId}`);
         }
 
         const updateResult = await Order.updateOne(
@@ -161,19 +188,22 @@ async function deleteOrderDocument(order: any): Promise<boolean> {
             { $unset: { file_path: "", file_id: "" } },
         );
         if (updateResult.matchedCount === 0) {
-            console.error(`Could not find order ${orderId} while clearing document references`);
+            console.error("Could not find order while clearing document references");
             return false;
         }
-        console.log(`Document references cleared for order ${orderId}`);
         return true;
     } catch (error) {
-        console.error("Delete order document error:", error);
+        console.error("Delete order document error");
         return false;
     }
 }
 
 
-router.patch("/orders/:orderId/quote", authenticate, async (req: AuthRequest, res) => {
+router.patch(
+    "/orders/:orderId/quote",
+    authenticate,
+    shopOrderMutationRateLimit,
+    async (req: AuthRequest, res) => {
     try {
         if (!req.user) {
             return res.status(401).json({
@@ -182,43 +212,39 @@ router.patch("/orders/:orderId/quote", authenticate, async (req: AuthRequest, re
             });
         }
 
-        if (
-            req.user.role !== "shop_owner" &&
-            req.user.role !== "shop_staff"
-        ) {
+        if (req.user.role !== "shop_owner") {
             return res.status(403).json({
                 success: false,
                 message: "Shop access required",
             });
         }
 
-        const { price, estimatedTimeMinutes, note = "" } = req.body;
+        const orderId = String(req.params.orderId);
+        if (!mongoose.Types.ObjectId.isValid(orderId)) {
+            return res.status(400).json({ success: false, message: "Invalid order ID" });
+        }
 
-        const parsedPrice = Number(price);
-        const parsedTime = Number(estimatedTimeMinutes);
+        const { price, estimatedTimeMinutes, note = "" } = req.body ?? {};
 
         // Validate quotation price.
         if (
-            price === undefined ||
-            price === null ||
-            price === "" ||
-            !Number.isFinite(parsedPrice) ||
-            parsedPrice < 0
+            typeof price !== "number" ||
+            !Number.isFinite(price) ||
+            price < 1
         ) {
             return res.status(400).json({
                 success: false,
-                message: "Enter a valid quotation price",
+                message: "Enter a valid quotation price of at least ₹1",
             });
         }
 
         // Validate estimated completion time.
         if (
-            estimatedTimeMinutes === undefined ||
-            estimatedTimeMinutes === null ||
-            estimatedTimeMinutes === "" ||
-            !Number.isInteger(parsedTime) ||
-            parsedTime < 1 ||
-            parsedTime > 1440
+            typeof estimatedTimeMinutes !== "number" ||
+            !Number.isFinite(estimatedTimeMinutes) ||
+            !Number.isInteger(estimatedTimeMinutes) ||
+            estimatedTimeMinutes < 1 ||
+            estimatedTimeMinutes > 1440
         ) {
             return res.status(400).json({
                 success: false,
@@ -245,54 +271,72 @@ router.patch("/orders/:orderId/quote", authenticate, async (req: AuthRequest, re
             });
         }
 
-        const order = await Order.findOne({
-            _id: String(req.params.orderId),
-            shop_id: shop._id,
-        });
-
-        if (!order) {
-            return res.status(404).json({
-                success: false,
-                message: "Order not found",
-            });
-        }
-
-        // A quotation can only be sent once while awaiting a quote.
-        if (
-            order.status !== "placed" ||
-            order.estimate_status === "sent"
-        ) {
-            return res.status(409).json({
-                success: false,
-                message:
-                    "A quotation can only be sent for an order awaiting a quote",
-            });
-        }
-
-        // Save the quotation without accepting the order.
-        order.final_price = parsedPrice;
-        order.estimated_time_minutes = parsedTime;
-        order.estimate_note = note.trim();
-        order.estimate_status = "sent";
-
-        // Keep status as "placed" until the customer responds.
-        await order.save();
-
-        // Notify clients subscribed to this order.
-        const io = req.app.get("io");
-
-        io?.to(`order:${order._id.toString()}`).emit(
-            "order:quote-updated",
+        const normalizedNote = note.trim();
+        const updatedOrder = await Order.findOneAndUpdate(
             {
-                orderId: order._id.toString(),
-                orderNumber: order.order_number,
-                finalPrice: order.final_price,
-                estimatedTimeMinutes: order.estimated_time_minutes,
-                estimateStatus: order.estimate_status,
-                estimateNote: order.estimate_note,
-                status: order.status,
-            }
+                _id: orderId,
+                shop_id: shop._id,
+                status: "placed",
+                estimate_status: "pending",
+            },
+            {
+                $set: {
+                    final_price: price,
+                    estimated_time_minutes: estimatedTimeMinutes,
+                    estimate_note: normalizedNote,
+                    estimate_status: "sent",
+                },
+            },
+            { returnDocument: "after", runValidators: true },
         );
+
+        let order = updatedOrder;
+        if (!order) {
+            const currentOrder = await Order.findOne({
+                _id: orderId,
+                shop_id: shop._id,
+            });
+
+            if (!currentOrder) {
+                return res.status(404).json({ success: false, message: "Order not found" });
+            }
+
+            if (
+                currentOrder.estimate_status === "sent" &&
+                currentOrder.final_price === price &&
+                currentOrder.estimated_time_minutes === estimatedTimeMinutes &&
+                (currentOrder.estimate_note ?? "").trim() === normalizedNote
+            ) {
+                order = currentOrder;
+            } else {
+                return res.status(409).json({
+                    success: false,
+                    message: "A quotation can only be sent once while awaiting a quote",
+                });
+            }
+        } else {
+            // Notify only for the request that won the atomic update.
+            const io = req.app.get("io");
+
+            if (io) {
+                void emitToAuthorizedOrderRoom(
+                    io,
+                    order._id.toString(),
+                    "order:quote-updated",
+                    {
+                        orderId: order._id.toString(),
+                        orderNumber: order.order_number,
+                        finalPrice: order.final_price,
+                        estimatedTimeMinutes: order.estimated_time_minutes,
+                        estimateStatus: order.estimate_status,
+                        estimateNote: order.estimate_note,
+                        status: order.status,
+                    }
+                ).catch((error: unknown) => {
+                    console.error("Order room event delivery failed:", error);
+                });
+            }
+        }
 
         return res.json({
             success: true,
@@ -320,107 +364,154 @@ router.patch("/orders/:orderId/quote", authenticate, async (req: AuthRequest, re
 
 
 
-router.patch("/orders/:orderId/status", authenticate, async (req: AuthRequest, res) => {
+router.patch(
+    "/orders/:orderId/status",
+    authenticate,
+    shopOrderMutationRateLimit,
+    async (req: AuthRequest, res) => {
     try {
         if (!req.user) {
             return res.status(401).json({ success: false, message: "Authentication required" });
         }
-        if (req.user.role !== "shop_owner" && req.user.role !== "shop_staff") {
+        if (!isShopOwner(req.user.role)) {
             return res.status(403).json({ success: false, message: "Shop access required" });
         }
 
         const orderId = String(req.params.orderId);
         const { status } = req.body;
-        const allowedStatuses = ["accepted", "printing", "ready", "collected", "rejected", "failed"];
-        if (!allowedStatuses.includes(status)) {
+        if (!isShopFulfillmentTarget(status)) {
             return res.status(400).json({ success: false, message: "Invalid status" });
         }
 
-        const shop = await Shop.findOne({ owner_id: req.user.userId });
-        if (!shop) {
-            return res.status(404).json({ success: false, message: "Shop not assigned" });
-        }
-
-        const order = await Order.findOne({ _id: orderId, shop_id: shop._id });
-        if (!order) {
+        const authorized = await findOrderInOwnedShop<IShop, IOrder>(
+            req.user.userId,
+            orderId,
+            async (filter) => await Shop.findOne(filter),
+            async (filter) => await Order.findOne(filter),
+        );
+        if ("reason" in authorized) {
+            if (authorized.reason === "shop_not_found") {
+                return res.status(404).json({ success: false, message: "Shop not assigned" });
+            }
             return res.status(404).json({ success: false, message: "Order not found" });
         }
+        const { order, shop } = authorized;
+        const targetStatus = status;
+        const requiresVerifiedPayment = requiresVerifiedPaymentForFulfillment(targetStatus);
+        const responseFor = (persistedOrder: IOrder, cleanupSucceeded?: boolean) => ({
+            success: true,
+            message:
+                targetStatus === "collected" && cleanupSucceeded === false
+                    ? "Order collected, but document cleanup failed. Please check server logs."
+                    : "Order status updated successfully",
+            order: {
+                id: persistedOrder._id.toString(),
+                orderNumber: persistedOrder.order_number,
+                status: persistedOrder.status,
+                totalPages: persistedOrder.total_pages,
+                copies: persistedOrder.copies,
+                paperSize: persistedOrder.paper_size,
+                sides: persistedOrder.sides,
+                pageSelection: persistedOrder.pageSelection,
+                customPages: persistedOrder.customPages,
+                colorPages: persistedOrder.colorPages,
+                bwPages: persistedOrder.bwPages,
+                pagesPerSide: persistedOrder.pagesPerSide,
+                finalPrice: persistedOrder.final_price,
+                estimateStatus: persistedOrder.estimate_status,
+                estimateNote: persistedOrder.estimate_note,
+                acceptedAt: asIso(persistedOrder.accepted_at),
+                completedAt: asIso(persistedOrder.completed_at),
+                fileName: persistedOrder.file_name,
+            },
+        });
 
-        const validTransitions: Record<string, string[]> = {
-            placed: ["rejected"],
-            pending: ["rejected"],
-            confirmed: ["accepted", "rejected"],
-            accepted: ["printing", "failed"],
-            printing: ["ready", "failed"],
-            ready: ["collected"],
-        };
-        const nextStatuses = validTransitions[order.status] || [];
-        if (!nextStatuses.includes(status)) {
+        if (order.status === targetStatus) {
+            if (requiresVerifiedPayment && order.payment_status !== "verified") {
+                return res.status(409).json({ success: false, message: "Verified payment is required for fulfillment" });
+            }
+            if (targetStatus === "rejected" && order.payment_status === "verified") {
+                return res.status(409).json({ success: false, message: "A verified paid order cannot be rejected through this endpoint" });
+            }
+            return res.json(responseFor(order));
+        }
+
+        if (!isShopFulfillmentTransition(order.status, targetStatus)) {
             return res.status(400).json({
                 success: false,
                 message: `Cannot change status from ${order.status} to ${status}`,
             });
         }
-
-        if (status === "accepted") {
-            order.accepted_at = new Date();
+        if (requiresVerifiedPayment && order.payment_status !== "verified") {
+            return res.status(409).json({ success: false, message: "Verified payment is required for fulfillment" });
         }
-        if (status === "ready") {
-            order.completed_at = new Date();
+        if (targetStatus === "rejected" && order.payment_status === "verified") {
+            return res.status(409).json({ success: false, message: "A verified paid order cannot be rejected through this endpoint" });
         }
 
-        order.status = status;
-        await order.save();
-
-        const io = req.app.get("io");
-        if (io) {
-            io.to(`order:${order._id.toString()}`).emit("order:status-updated", {
-                orderId: order._id.toString(),
-                orderNumber: order.order_number,
+        const transitionAt = new Date();
+        const updatedOrder = await Order.findOneAndUpdate(
+            {
+                _id: orderId,
+                shop_id: shop._id,
                 status: order.status,
-                estimated_time_minutes: order.estimated_time_minutes,
-                final_price: order.final_price,
-                estimate_status: order.estimate_status,
-                estimate_note: order.estimate_note,
-                accepted_at: order.accepted_at,
-                completed_at: order.completed_at,
+                ...(requiresVerifiedPayment ? { payment_status: "verified" } : {}),
+            },
+            {
+                $set: {
+                    status: targetStatus,
+                    ...(targetStatus === "accepted" ? { accepted_at: transitionAt } : {}),
+                    ...(targetStatus === "ready" ? { completed_at: transitionAt } : {}),
+                },
+            },
+            { returnDocument: "after", runValidators: true },
+        );
+
+        if (!updatedOrder) {
+            const latestOrder = await Order.findOne({ _id: orderId, shop_id: shop._id });
+            if (
+                latestOrder &&
+                latestOrder.status === targetStatus &&
+                (!requiresVerifiedPayment || latestOrder.payment_status === "verified") &&
+                (targetStatus !== "rejected" || latestOrder.payment_status !== "verified")
+            ) {
+                return res.json(responseFor(latestOrder));
+            }
+            return res.status(409).json({
+                success: false,
+                message: "The order status changed. Refresh and try again.",
             });
         }
 
-        console.log(`Order ${order.order_number} status changed to ${status}`);
-        let documentCleanupSucceeded: boolean | undefined;
-        if (status === "collected") {
-            documentCleanupSucceeded = await deleteOrderDocument(order);
+        const io = req.app.get("io");
+        if (io) {
+            void emitToAuthorizedOrderRoom(
+                io,
+                updatedOrder._id.toString(),
+                "order:status-updated",
+                {
+                    orderId: updatedOrder._id.toString(),
+                    orderNumber: updatedOrder.order_number,
+                    status: updatedOrder.status,
+                    estimated_time_minutes: updatedOrder.estimated_time_minutes,
+                    final_price: updatedOrder.final_price,
+                    estimate_status: updatedOrder.estimate_status,
+                    estimate_note: updatedOrder.estimate_note,
+                    accepted_at: updatedOrder.accepted_at,
+                    completed_at: updatedOrder.completed_at,
+                }
+            ).catch((error: unknown) => {
+                console.error("Order room event delivery failed:", error);
+            });
         }
 
-        return res.json({
-            success: true,
-            message:
-                status === "collected" && documentCleanupSucceeded === false
-                    ? "Order collected, but document cleanup failed. Please check server logs."
-                    : "Order status updated successfully",
-            order: {
-                id: order._id.toString(),
-                orderNumber: order.order_number,
-                status: order.status,
-                totalPages: order.total_pages,
-                copies: order.copies,
-                paperSize: order.paper_size,
-                sides: order.sides,
-                pageSelection: order.pageSelection,
-                customPages: order.customPages,
-                colorPages: order.colorPages,
-                bwPages: order.bwPages,
-                pagesPerSide: order.pagesPerSide,
+        console.log(`Order ${updatedOrder.order_number} status changed to ${status}`);
+        let documentCleanupSucceeded: boolean | undefined;
+        if (status === "collected") {
+            documentCleanupSucceeded = await deleteOrderDocument(updatedOrder);
+        }
 
-                finalPrice: order.final_price,
-                estimateStatus: order.estimate_status,
-                estimateNote: order.estimate_note,
-                acceptedAt: asIso(order.accepted_at),
-                completedAt: asIso(order.completed_at),
-                fileName: order.file_name,
-            },
-        });
+        return res.json(responseFor(updatedOrder, documentCleanupSucceeded));
     } catch (error) {
         console.error("Update order status error:", error);
         return res.status(500).json({ success: false, message: "Failed to update order status" });

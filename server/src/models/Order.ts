@@ -1,23 +1,31 @@
 import mongoose, { Document, Schema } from "mongoose";
-export type OrderStatus =
-    | "placed"
-    | "accepted"
-    | "awaiting_payment"
-    | "payment_submitted"
-    | "confirmed"
-    | "printing"
-    | "ready"
-    | "collected"
-    | "cancelled"
-    | "rejected"
-    | "failed"
-    | "pending";
+export const ORDER_STATUSES = [
+    "pending",
+    "placed",
+    "accepted",
+    "awaiting_payment",
+    "payment_submitted",
+    "confirmed",
+    "printing",
+    "ready",
+    "collected",
+    "cancelled",
+    "rejected",
+    "failed",
+] as const;
+
+export type OrderStatus = (typeof ORDER_STATUSES)[number];
 
 
 export type EstimateStatus = "pending" | "sent";
+export type ManualPaymentVerificationMethod =
+    | "customer_utr"
+    | "manual_off_platform";
+export type OrderPaymentMethod = "upi_direct" | "razorpay";
 
 export interface IOrder extends Document {
     order_number: string;
+    idempotency_fingerprint?: string;
 
     customer_id: mongoose.Types.ObjectId;
     shop_id: mongoose.Types.ObjectId;
@@ -102,14 +110,31 @@ export interface IOrder extends Document {
     | "pending_verification"
     | "verified"
     | "rejected";
+    payment_method?: OrderPaymentMethod;
     razorpay_order_id?: string;
     razorpay_payment_id?: string;
     razorpay_signature?: string;
+    razorpay_order_creation_state?: "creating" | "uncertain" | "completed";
+    razorpay_order_creation_started_at?: Date;
     payment_utr?: string;
     payment_proof_url?: string;
     payment_submitted_at?: Date;
     payment_verified_at?: Date;
+    payment_verification_audit: Array<{
+        shop_owner_id: mongoose.Types.ObjectId;
+        method: ManualPaymentVerificationMethod;
+        evidence_reference: string;
+        verified_at: Date;
+    }>;
     payment_rejection_reason?: string;
+    payment_claims: Array<{
+        utr: string;
+        submitted_at: Date;
+        status: "pending_verification" | "verified" | "rejected";
+        rejection_reason?: string;
+        decided_by?: mongoose.Types.ObjectId;
+        decided_at?: Date;
+    }>;
 
 }
 
@@ -126,6 +151,14 @@ const orderSchema = new Schema<IOrder>(
             required: true,
             unique: true,
             trim: true,
+        },
+
+        // Optional request fingerprint used to reject key reuse with a
+        // different order payload. It is excluded from normal query results.
+        idempotency_fingerprint: {
+            type: String,
+            select: false,
+            match: /^[a-f0-9]{64}$/,
         },
 
         // ============================================================
@@ -258,18 +291,7 @@ const orderSchema = new Schema<IOrder>(
 
         status: {
             type: String,
-            enum: [
-                "pending",
-                "placed",
-                "accepted",
-                "awaiting_payment",
-                "payment_submitted",
-                "confirmed",
-                "printing",
-                "ready",
-                "collected",
-                "cancelled",
-            ],
+            enum: ORDER_STATUSES,
             default: "pending",
         },
 
@@ -290,7 +312,7 @@ const orderSchema = new Schema<IOrder>(
         estimated_time_minutes: {
             type: Number,
             min: 1,
-            max: 20,
+            max: 1440,
         },
 
         // ============================================================
@@ -363,6 +385,15 @@ const orderSchema = new Schema<IOrder>(
             trim: true,
             index: true,
         },
+        razorpay_order_creation_state: {
+            type: String,
+            enum: ["creating", "uncertain", "completed"],
+            default: undefined,
+        },
+        razorpay_order_creation_started_at: {
+            type: Date,
+            default: undefined,
+        },
         razorpay_payment_id: {
             type: String,
             default: "",
@@ -388,6 +419,12 @@ const orderSchema = new Schema<IOrder>(
             index: true,
         },
 
+        payment_method: {
+            type: String,
+            enum: ["upi_direct", "razorpay"],
+            default: undefined,
+        },
+
         payment_utr: {
             type: String,
             default: "",
@@ -411,11 +448,65 @@ const orderSchema = new Schema<IOrder>(
             default: undefined,
         },
 
+        payment_verification_audit: {
+            type: [
+                new Schema(
+                    {
+                        shop_owner_id: {
+                            type: Schema.Types.ObjectId,
+                            ref: "User",
+                            required: true,
+                        },
+                        method: {
+                            type: String,
+                            enum: ["customer_utr", "manual_off_platform"],
+                            required: true,
+                        },
+                        evidence_reference: {
+                            type: String,
+                            required: true,
+                            trim: true,
+                            maxlength: 120,
+                        },
+                        verified_at: {
+                            type: Date,
+                            required: true,
+                        },
+                    },
+                    { _id: false }
+                ),
+            ],
+            default: [],
+        },
+
         payment_rejection_reason: {
             type: String,
             default: "",
             trim: true,
             maxlength: 500,
+        },
+
+        // Keep every UPI claim and shop decision; the scalar payment_utr and
+        // payment_status fields remain the current-claim compatibility view.
+        payment_claims: {
+            type: [
+                new Schema(
+                    {
+                        utr: { type: String, required: true, trim: true, maxlength: 30 },
+                        submitted_at: { type: Date, required: true },
+                        status: {
+                            type: String,
+                            enum: ["pending_verification", "verified", "rejected"],
+                            required: true,
+                        },
+                        rejection_reason: { type: String, trim: true, maxlength: 500 },
+                        decided_by: { type: Schema.Types.ObjectId, ref: "User" },
+                        decided_at: Date,
+                    },
+                    { _id: false }
+                ),
+            ],
+            default: [],
         },
     },
     {
@@ -432,6 +523,17 @@ orderSchema.index({
     shop_id: 1,
     status: 1,
 });
+
+// Deployment must provision this index before accepting UPI submissions.
+// Multikey uniqueness prevents the same reference being claimed by two orders.
+orderSchema.index(
+    { "payment_claims.utr": 1 },
+    {
+        unique: true,
+        name: "payment_claims_utr_unique",
+        partialFilterExpression: { "payment_claims.utr": { $type: "string" } },
+    }
+);
 
 orderSchema.index({
     customer_id: 1,

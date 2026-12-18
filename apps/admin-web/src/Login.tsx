@@ -1,7 +1,58 @@
 
+import { GoogleLogin } from "@react-oauth/google";
+import type { CredentialResponse } from "@react-oauth/google";
+import { API_BASE_URL } from "./api";
 import "./Login.css";
 
 function Login() {
+    const handleGoogleSuccess = async (
+        credentialResponse: CredentialResponse
+    ) => {
+        try {
+            if (!credentialResponse.credential) {
+                alert("Google login failed. No credential received.");
+                return;
+            }
+
+            const response = await fetch(
+                `${API_BASE_URL}/api/auth/google`,
+                {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json",
+                    },
+                    body: JSON.stringify({
+                        credential: credentialResponse.credential,
+                    }),
+                }
+            );
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                alert(data.message || "Admin login failed");
+                return;
+            }
+
+            localStorage.setItem("adminToken", data.token);
+            localStorage.setItem(
+                "adminUser",
+                JSON.stringify(data.user)
+            );
+
+            window.dispatchEvent(new Event("admin-login-success"));
+
+            // Dashboard integration will be added in the next step.
+        } catch (error) {
+            console.error("Google login error:", error);
+            alert("Unable to connect to PrintNAI server.");
+        }
+    };
+
+    const handleGoogleFailure = () => {
+        alert("Google Sign-In failed. Please try again.");
+    };
+
     return (
         <div className="login-container">
             <div className="login-card">
@@ -16,13 +67,20 @@ function Login() {
                     <p>Sign in to manage your PrintNAI platform.</p>
                 </div>
 
-                <button className="google-login-button" disabled>
-                    <span className="google-icon">G</span>
-                    Continue with Google
-                </button>
+                <div className="google-login-button">
+                    <GoogleLogin
+                        onSuccess={handleGoogleSuccess}
+                        onError={handleGoogleFailure}
+                        theme="outline"
+                        size="large"
+                        text="continue_with"
+                        shape="rectangular"
+                        width="280"
+                    />
+                </div>
 
                 <p className="login-note">
-                    Google Sign-In will be enabled after OAuth configuration.
+                    Sign in using your authorized administrator Google account.
                 </p>
 
                 <div className="login-footer">

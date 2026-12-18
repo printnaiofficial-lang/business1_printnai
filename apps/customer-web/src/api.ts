@@ -1,4 +1,7 @@
-const API_BASE_URL = "http://localhost:5000/api";
+export const API_BASE_URL = (
+    import.meta.env?.VITE_API_BASE_URL || "http://localhost:5000"
+).replace(/\/+$/, "");
+const API_ROOT_URL = `${API_BASE_URL}/api`;
 
 export async function apiRequest(
     endpoint: string,
@@ -6,7 +9,7 @@ export async function apiRequest(
 ) {
     const token = localStorage.getItem("printnai_token");
 
-    const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+    const response = await fetch(`${API_ROOT_URL}${endpoint}`, {
         ...options,
         headers: {
             "Content-Type": "application/json",
@@ -31,5 +34,33 @@ export async function login(email: string, password: string) {
             email,
             password,
         }),
+    });
+}
+
+export async function registerCustomer(
+    name: string,
+    email: string,
+    password: string
+) {
+    return apiRequest("/auth/register-customer", {
+        method: "POST",
+        body: JSON.stringify({
+            name,
+            email,
+            password,
+        }),
+    });
+}
+
+export async function createCustomerOrder(
+    order: Record<string, unknown>,
+    idempotencyKey: string
+) {
+    return apiRequest("/orders", {
+        method: "POST",
+        headers: {
+            "Idempotency-Key": idempotencyKey,
+        },
+        body: JSON.stringify(order),
     });
 }

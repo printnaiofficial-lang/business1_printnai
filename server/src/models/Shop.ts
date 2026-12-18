@@ -6,6 +6,7 @@ export interface IShop extends Document {
     rejectionReason?: string;
     approvedAt?: Date;
     approvedBy?: mongoose.Types.ObjectId;
+
     name: string;
     address: string;
     owner_id?: mongoose.Types.ObjectId;
@@ -17,8 +18,6 @@ export interface IShop extends Document {
     pincode?: string;
 
     shop_photo_url?: string;
-    // Add inside your existing Shop schema definition.
-
     payment_qr_url?: string;
     upi_id?: string;
 
@@ -61,6 +60,7 @@ const shopSchema = new Schema<IShop>(
             type: Schema.Types.ObjectId,
             ref: "User",
         },
+
         name: {
             type: String,
             required: true,
@@ -114,6 +114,7 @@ const shopSchema = new Schema<IShop>(
             type: String,
             trim: true,
         },
+
         upi_id: {
             type: String,
             trim: true,

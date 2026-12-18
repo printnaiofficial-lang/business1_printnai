@@ -7,7 +7,11 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "test": "node scripts/run-backend-tests.mjs",
+    "test:unit": "node scripts/run-backend-tests.mjs",
+    "test:focused": "tsx --test",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@types/multer": "^2.2.0",
@@ -17,6 +21,7 @@
     "express": "^5.1.0",
     "google-auth-library": "^11.3.4",
     "jsonwebtoken": "^9.0.3",
+    "mongodb": "^7.10.0",
     "mongoose": "^9.10.0",
     "multer": "^2.4.0",
     "pdf-lib": "^1.17.1",

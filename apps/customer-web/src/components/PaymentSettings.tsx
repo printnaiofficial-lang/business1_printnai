@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-
-const API_BASE = "http://localhost:5000";
+import { API_BASE_URL } from "../api";
 
 type Props = {
   // Pass the logged-in shop owner's token.
@@ -23,7 +22,7 @@ export default function PaymentSettings({ token }: Props) {
     async function loadProfile() {
       try {
         const response = await fetch(
-          `${API_BASE}/api/shops/profile`,
+          `${API_BASE_URL}/api/shops/profile`,
           {
             headers: { Authorization: `Bearer ${token}` },
           }
@@ -102,7 +101,7 @@ export default function PaymentSettings({ token }: Props) {
 
     try {
       const response = await fetch(
-        `${API_BASE}/api/shops/profile/payment-details`,
+        `${API_BASE_URL}/api/shops/profile/payment-details`,
         {
           method: "PATCH",
           headers: {
@@ -143,7 +142,7 @@ export default function PaymentSettings({ token }: Props) {
       formData.append("image", selectedFile);
 
       const response = await fetch(
-        `${API_BASE}/api/shops/profile/payment-qr`,
+        `${API_BASE_URL}/api/shops/profile/payment-qr`,
         {
           method: "POST",
           headers: {
@@ -219,7 +218,7 @@ export default function PaymentSettings({ token }: Props) {
               previewUrl ||
               (savedQrUrl.startsWith("http")
                 ? savedQrUrl
-                : `${API_BASE}${savedQrUrl}`)
+                : `${API_BASE_URL}${savedQrUrl}`)
             }
             alt="Shop payment QR code"
             className="h-56 w-56 rounded-xl border border-gray-200 object-contain p-2"

@@ -5,27 +5,178 @@ import { authenticate } from "../middleware/auth.js";
 import type { AuthRequest } from "../middleware/auth.js";
 import { User } from "../models/User.js";
 import { Shop } from "../models/Shop.js";
+import { recordAdminActivity } from "../services/adminActivityLog.js";
 import {
     comparePassword,
     createToken,
     createOwnerVerificationToken,
     hashPassword,
 } from "../auth.js";
+import {
+    authenticatedUserAndIpKey,
+    createFailureOnlyRateLimit,
+    createRateLimitMiddleware,
+    requestIpKey,
+} from "../utils/rateLimit.js";
 
 
 const router = Router();
-const googleClient = new OAuth2Client();
+const AUTH_QUERY_MAX_TIME_MS = 5000;
+const registerShopRateLimit = createRateLimitMiddleware([
+    { limit: 5, windowMs: 60 * 60_000, key: requestIpKey },
+]);
+const registerCustomerRateLimit = createRateLimitMiddleware([
+    { limit: 5, windowMs: 60 * 60_000, key: requestIpKey },
+]);
+const loginFailureLimit = createFailureOnlyRateLimit({
+    limit: 10,
+    windowMs: 15 * 60_000,
+    key: requestIpKey,
+});
+const ownerVerificationFailureLimit = createFailureOnlyRateLimit({
+    limit: 5,
+    windowMs: 15 * 60_000,
+    key: authenticatedUserAndIpKey,
+});
+const googleLoginRateLimit = createRateLimitMiddleware([
+    { limit: 10, windowMs: 15 * 60_000, key: requestIpKey },
+]);
+const securityTestModeRequested =
+    process.env.SECURITY_TEST_ENABLED !== undefined ||
+    process.env.NODE_ENV === "test";
+const securityTestMode =
+    process.env.SECURITY_TEST_ENABLED === "true" &&
+    process.env.NODE_ENV === "test";
+
+if (securityTestModeRequested && !securityTestMode) {
+    throw new Error(
+        "Google authentication requires explicit security-test mode."
+    );
+}
+
+const googleClient = securityTestMode
+    ? undefined
+    : new OAuth2Client();
 
 // ============================================================
 // CUSTOMER REGISTRATION
 // ============================================================
+
+router.post(
+    "/register-customer",
+    registerCustomerRateLimit,
+    async (req, res) => {
+        try {
+            const body = req.body;
+            if (
+                typeof body !== "object" ||
+                body === null ||
+                Array.isArray(body) ||
+                Object.keys(body).some((key) =>
+                    !["name", "email", "password"].includes(key)
+                )
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Only name, email, and password are allowed.",
+                });
+            }
+
+            const { name, email, password } = body as Record<string, unknown>;
+            const normalizedName =
+                typeof name === "string" ? name.trim() : "";
+            const normalizedEmail =
+                typeof email === "string" ? email.trim().toLowerCase() : "";
+
+            if (!normalizedName || !normalizedEmail || typeof password !== "string") {
+                return res.status(400).json({
+                    success: false,
+                    message: "Name, email, and password are required.",
+                });
+            }
+
+            if (
+                normalizedName.length > 100 ||
+                normalizedEmail.length > 254 ||
+                !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Name or email is invalid.",
+                });
+            }
+
+            if (
+                password.length < 8 ||
+                Buffer.byteLength(password, "utf8") > 72
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Password must be at least 8 characters and no more than 72 UTF-8 bytes.",
+                });
+            }
+
+            const existingUser = await User.findOne({
+                email: normalizedEmail,
+            }).maxTimeMS(AUTH_QUERY_MAX_TIME_MS);
+
+            if (existingUser) {
+                return res.status(409).json({
+                    success: false,
+                    message: "Email already registered.",
+                });
+            }
+
+            const passwordHash = await hashPassword(password);
+            const user = await User.create({
+                name: normalizedName,
+                email: normalizedEmail,
+                passwordHash,
+                role: "customer",
+                isActive: true,
+            });
+
+            return res.status(201).json({
+                success: true,
+                user: {
+                    id: user._id,
+                    name: user.name,
+                    email: user.email,
+                    role: user.role,
+                },
+            });
+        } catch (error) {
+            if (
+                typeof error === "object" &&
+                error !== null &&
+                "code" in error &&
+                error.code === 11000 &&
+                "keyPattern" in error &&
+                typeof error.keyPattern === "object" &&
+                error.keyPattern !== null &&
+                "email" in error.keyPattern
+            ) {
+                return res.status(409).json({
+                    success: false,
+                    message: "Email already registered.",
+                });
+            }
+
+            console.error("Customer registration error");
+            return res.status(500).json({
+                success: false,
+                message: "Customer registration failed. Please try again.",
+            });
+        }
+    }
+);
 
 
 /**
  * SHOP OWNER REGISTRATION
  * POST /api/auth/register-shop
  */
-router.post("/register-shop", async (req, res) => {
+router.post("/register-shop", registerShopRateLimit, async (req, res) => {
     let createdUserId: string | null = null;
 
     try {
@@ -57,7 +208,7 @@ router.post("/register-shop", async (req, res) => {
 
         const existingUser = await User.findOne({
             email: normalizedEmail,
-        });
+        }).maxTimeMS(AUTH_QUERY_MAX_TIME_MS);
 
         if (existingUser) {
             return res.status(409).json({
@@ -117,7 +268,8 @@ router.post("/register-shop", async (req, res) => {
         // Avoid leaving an owner account behind if shop creation fails.
         if (createdUserId) {
             try {
-                await User.findByIdAndDelete(createdUserId);
+                await User.findByIdAndDelete(createdUserId)
+                    .maxTimeMS(AUTH_QUERY_MAX_TIME_MS);
             } catch (cleanupError) {
                 console.error(
                     "Could not clean up incomplete shop registration:",
@@ -139,7 +291,7 @@ router.post("/register-shop", async (req, res) => {
 // LOGIN
 // ============================================================
 
-router.post("/login", async (req, res) => {
+router.post("/login", loginFailureLimit.middleware, async (req, res) => {
     try {
         const { email, password } = req.body;
 
@@ -159,9 +311,10 @@ router.post("/login", async (req, res) => {
 
         const user = await User.findOne({
             email: normalizedEmail,
-        });
+        }).maxTimeMS(AUTH_QUERY_MAX_TIME_MS);
 
         if (!user || !user.isActive) {
+            loginFailureLimit.recordFailure(req);
             return res.status(401).json({
                 success: false,
                 message: "Invalid email or password",
@@ -174,9 +327,17 @@ router.post("/login", async (req, res) => {
         );
 
         if (!passwordValid) {
+            loginFailureLimit.recordFailure(req);
             return res.status(401).json({
                 success: false,
                 message: "Invalid email or password",
+            });
+        }
+
+        if (user.role === "admin") {
+            return res.status(403).json({
+                success: false,
+                message: "Password login is not available for this account.",
             });
         }
 
@@ -184,8 +345,7 @@ router.post("/login", async (req, res) => {
         // Customer login should use a separate customer flow.
         if (
             user.role !== "customer" &&
-            user.role !== "shop_owner" &&
-            user.role !== "admin"
+            user.role !== "shop_owner"
         ) {
             return res.status(403).json({
                 success: false,
@@ -196,7 +356,9 @@ router.post("/login", async (req, res) => {
         if (user.role === "shop_owner") {
             const shop = await Shop.findOne({
                 owner_id: user._id,
-            }).select("approvalStatus");
+            })
+                .maxTimeMS(AUTH_QUERY_MAX_TIME_MS)
+                .select("approvalStatus");
 
             if (!shop) {
                 return res.status(403).json({
@@ -254,6 +416,7 @@ router.post("/login", async (req, res) => {
 router.post(
     "/verify-owner",
     authenticate,
+    ownerVerificationFailureLimit.middleware,
     async (req: AuthRequest, res) => {
         try {
             const { password } = req.body;
@@ -272,7 +435,8 @@ router.post(
                 });
             }
 
-            const user = await User.findById(req.user.userId);
+            const user = await User.findById(req.user.userId)
+                .maxTimeMS(AUTH_QUERY_MAX_TIME_MS);
 
             if (!user || !user.isActive || user.role !== "shop_owner") {
                 return res.status(403).json({
@@ -287,6 +451,7 @@ router.post(
             );
 
             if (!passwordValid) {
+                ownerVerificationFailureLimit.recordFailure(req);
                 return res.status(401).json({
                     success: false,
                     message: "Incorrect password",
@@ -327,7 +492,9 @@ router.get("/me", authenticate, async (req: AuthRequest, res) => {
 
         const user = await User.findById(
             req.user.userId
-        ).select("-passwordHash");
+        )
+            .maxTimeMS(AUTH_QUERY_MAX_TIME_MS)
+            .select("-passwordHash");
 
         if (!user || !user.isActive) {
             return res.status(404).json({
@@ -352,6 +519,107 @@ router.get("/me", authenticate, async (req: AuthRequest, res) => {
         return res.status(500).json({
             success: false,
             message: "Failed to get user",
+        });
+    }
+});
+router.post("/google", googleLoginRateLimit, async (req, res) => {
+    try {
+        if (securityTestMode || !googleClient) {
+            return res.status(503).json({
+                success: false,
+                message: "Google authentication is disabled in security-test mode",
+            });
+        }
+
+        const { credential } = req.body;
+
+        if (!credential || typeof credential !== "string") {
+            return res.status(400).json({
+                success: false,
+                message: "Google credential is required",
+            });
+        }
+
+        const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
+        const ADMIN_EMAIL = process.env.ADMIN_EMAIL?.toLowerCase().trim();
+
+        if (!GOOGLE_CLIENT_ID || !ADMIN_EMAIL) {
+            return res.status(500).json({
+                success: false,
+                message: "Google authentication configuration is missing",
+            });
+        }
+
+        const ticket = await googleClient.verifyIdToken({
+            idToken: credential,
+            audience: GOOGLE_CLIENT_ID,
+        });
+
+        const payload = ticket.getPayload();
+
+        if (!payload || !payload.email || payload.email_verified !== true) {
+            return res.status(401).json({
+                success: false,
+                message: "Invalid or unverified Google account",
+            });
+        }
+
+        const email = payload.email.toLowerCase().trim();
+
+        // Only the configured administrator is allowed
+        if (email !== ADMIN_EMAIL) {
+            return res.status(403).json({
+                success: false,
+                message: "Access denied. Administrator account required.",
+            });
+        }
+
+        // Find the existing admin account
+        const user = await User.findOne({ email })
+            .maxTimeMS(AUTH_QUERY_MAX_TIME_MS);
+
+        if (!user || !user.isActive || user.role !== "admin") {
+            return res.status(403).json({
+                success: false,
+                message: "Administrator account is not authorized",
+            });
+        }
+
+        // Generate PrintNAI JWT
+        const token = createToken(
+            user._id.toString(),
+            user.role
+        );
+
+        try {
+            await recordAdminActivity({
+                adminId: user._id.toString(),
+                action: "admin_login",
+                description: "Administrator signed in with Google",
+                targetType: "authentication",
+            });
+        } catch (activityError) {
+            console.error("Admin login activity log failed:", activityError);
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Admin login successful",
+            token,
+            user: {
+                id: user._id,
+                name: user.name,
+                email: user.email,
+                role: user.role,
+            },
+        });
+
+    } catch (error) {
+        console.error("Google admin login error:", error);
+
+        return res.status(401).json({
+            success: false,
+            message: "Google authentication failed",
         });
     }
 });

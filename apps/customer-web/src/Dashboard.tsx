@@ -1,11 +1,23 @@
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { io } from "socket.io-client";
-import { apiRequest } from "./api";
+import { API_BASE_URL, apiRequest, createCustomerOrder } from "./api";
 import type { Socket } from "socket.io-client";
-
-const API_BASE_URL =
-    (import.meta as any).env?.VITE_API_BASE_URL || "http://localhost:5000";
+import {
+    beginSynchronization,
+    bindCustomerOrderSocket,
+    captureRevision,
+    consumeFollowUp,
+    consumeSynchronizationFollowUp,
+    finishSynchronization,
+    isRevisionCurrent,
+    markSocketRevision as markSocketRevisionHelper,
+    mergeOrderUpdate,
+    mergeOrdersWithUpdate,
+    normalizeOrders,
+    reconcileOrders,
+    reconcileSelectedOrder,
+} from "./orderSynchronization";
 
 type Order = {
     id: string;
@@ -42,6 +54,8 @@ type Order = {
 
     paymentUtr?: string;
     payment_utr?: string;
+    paymentMethod?: "upi_direct" | "razorpay";
+    paymentRejectionReason?: string;
     documentAvailable?: boolean;
 
 };
@@ -183,6 +197,18 @@ function isValidPageRange(
 
 function Dashboard({ onLogout }: DashboardProps) {
     const socketRef = useRef<Socket | null>(null);
+    const orderSubmissionRef = useRef<{
+        fingerprint: string;
+        key: string;
+    } | null>(null);
+    const orderCreationInFlightRef = useRef(false);
+    const syncInFlightRef = useRef({ inFlight: false });
+    const mountedRef = useRef(true);
+    const socketRevisionRef = useRef({
+        revision: 0,
+        followUpQueued: false,
+        followUpUsed: false,
+    });
     const [reviewOrder, setReviewOrder] = useState<Order | null>(null);
     const [policyAccepted, setPolicyAccepted] = useState(false);
     const [socketConnected, setSocketConnected] = useState(false);
@@ -193,6 +219,9 @@ function Dashboard({ onLogout }: DashboardProps) {
     const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
     const [respondingOrderId, setRespondingOrderId] =
         useState<string | null>(null);
+    const [creatingOrder, setCreatingOrder] = useState(false);
+    const [upiDetailsByOrder, setUpiDetailsByOrder] = useState<Record<string, { shopName: string; upiId: string; qrUrl: string; amount: number }>>({});
+    const [upiUtr, setUpiUtr] = useState("");
 
     const [quotationMessage, setQuotationMessage] = useState("");
 
@@ -270,13 +299,17 @@ function Dashboard({ onLogout }: DashboardProps) {
     ============================================================ */
 
 
-    async function loadOrders() {
-        console.log("DEBUG: loadOrders() started");
-        try {
+    const loadOrders = useCallback(async (showLoading = true) => {
+        if (!beginSynchronization(syncInFlightRef.current)) {
+            return;
+        }
+
+        const requestRevision = captureRevision(socketRevisionRef.current);
+        if (showLoading) {
             setLoading(true);
-            setError("");
+        }
 
-
+        try {
             const token = localStorage.getItem("printnai_token");
 
             if (!token) {
@@ -289,61 +322,58 @@ function Dashboard({ onLogout }: DashboardProps) {
                 },
             });
 
-            const normalizedOrders: Order[] = (data.orders || []).map(
-                (order: any) => ({
-                    ...order,
-                    id: String(order.id ?? order._id ?? ""),
-                    finalPrice:
-                        order.finalPrice ?? order.final_price ?? undefined,
-                    estimatedTimeMinutes:
-                        order.estimatedTimeMinutes ??
-                        order.estimated_time_minutes ??
-                        null,
-                    estimateStatus:
-                        order.estimateStatus ?? order.estimate_status,
-                    estimateNote:
-                        order.estimateNote ?? order.estimate_note,
-                    paymentQrUrl:
-                        order.paymentQrUrl ?? order.payment_qr_url ?? "",
+            if (!mountedRef.current) {
+                return;
+            }
 
-                    paymentUpiId:
-                        order.paymentUpiId ?? order.payment_upi_id ?? "",
+            const normalizedOrders = normalizeOrders(data.orders || []) as Order[];
+            if (!isRevisionCurrent(
+                socketRevisionRef.current,
+                requestRevision
+            )) {
+                return;
+            }
 
-                    paymentStatus:
-                        order.paymentStatus ?? order.payment_status ?? "not_submitted",
-
-                    paymentUtr:
-                        order.paymentUtr ?? order.payment_utr ?? "",
-                })
+            setOrders((currentOrders) =>
+                isRevisionCurrent(socketRevisionRef.current, requestRevision)
+                    ? reconcileOrders(currentOrders, normalizedOrders) as Order[]
+                    : currentOrders
             );
-
-            setOrders(normalizedOrders);
-
-            // Keep an open order dialog synchronized with refreshed data.
-            setSelectedOrder((currentOrder) => {
-                if (!currentOrder) return null;
-
-                return (
-                    normalizedOrders.find(
-                        (order) => order.id === currentOrder.id
-                    ) ?? currentOrder
-                );
-            });
+            setSelectedOrder((currentOrder) =>
+                isRevisionCurrent(socketRevisionRef.current, requestRevision)
+                    ? reconcileSelectedOrder(currentOrder, normalizedOrders) as Order | null
+                    : currentOrder
+            );
+            setError("");
         } catch (err) {
-            setError(
-                err instanceof Error
-                    ? err.message
-                    : "Failed to load orders"
-            );
+            if (mountedRef.current) {
+                setError(
+                    err instanceof Error
+                        ? err.message
+                        : "Failed to load orders"
+                );
+            }
         } finally {
-            setLoading(false);
+            finishSynchronization(syncInFlightRef.current);
+            if (mountedRef.current && showLoading) {
+                setLoading(false);
+            }
+            const revisionFollowUp = consumeFollowUp(socketRevisionRef.current);
+            const queuedRefresh = consumeSynchronizationFollowUp(
+                syncInFlightRef.current
+            );
+            const followUpRequired = revisionFollowUp || queuedRefresh;
+            if (mountedRef.current && followUpRequired) {
+                void loadOrders(false);
+            }
         }
-    }
+    }, []);
 
     useEffect(() => {
         console.log("DEBUG: Initial orders effect running");
-        loadOrders();
-    }, []);
+        mountedRef.current = true;
+        void loadOrders();
+    }, [loadOrders]);
 
 
 
@@ -525,6 +555,45 @@ function Dashboard({ onLogout }: DashboardProps) {
         }
     }
 
+    async function loadUpiDetails(order: Order) {
+        if (respondingOrderId === order.id) return;
+        setRespondingOrderId(order.id);
+        setQuotationMessage("");
+        try {
+            const data = await apiRequest(`/orders/${encodeURIComponent(order.id)}/select-payment-method`, {
+                method: "POST",
+                body: JSON.stringify({ paymentMethod: "upi_direct" }),
+            });
+            if (!data.success) throw new Error(data.message || "Unable to load shop UPI details.");
+            setUpiDetailsByOrder((current) => ({ ...current, [order.id]: data.payment }));
+            setSelectedOrder((current) => current?.id === order.id ? { ...current, paymentMethod: "upi_direct" } : current);
+            setUpiUtr(order.paymentUtr ?? "");
+        } catch (error) {
+            setQuotationMessage(error instanceof Error ? error.message : "Unable to load shop UPI details.");
+        } finally {
+            setRespondingOrderId(null);
+        }
+    }
+
+    async function submitUpiClaim(order: Order) {
+        if (respondingOrderId === order.id) return;
+        setRespondingOrderId(order.id);
+        setQuotationMessage("");
+        try {
+            const data = await apiRequest(`/orders/${encodeURIComponent(order.id)}/payment-proof`, {
+                method: "POST",
+                body: JSON.stringify({ utr: upiUtr }),
+            });
+            if (!data.success) throw new Error(data.message || "Unable to submit payment reference.");
+            setQuotationMessage("UPI claim submitted. The shop must verify receipt before the order is confirmed.");
+            await loadOrders();
+        } catch (error) {
+            setQuotationMessage(error instanceof Error ? error.message : "Unable to submit payment reference.");
+        } finally {
+            setRespondingOrderId(null);
+        }
+    }
+
     /* ============================================================
        SOCKET.IO
     ============================================================ */
@@ -534,25 +603,36 @@ function Dashboard({ onLogout }: DashboardProps) {
         const token = localStorage.getItem("printnai_token");
 
         if (!token) return;
+        mountedRef.current = true;
 
         const socket = io(API_BASE_URL, {
             auth: { token },
+            withCredentials: false,
         });
 
         socketRef.current = socket;
 
-        socket.on("connect", () => {
+        const markSocketRevision = () => {
+            markSocketRevisionHelper(
+                socketRevisionRef.current,
+                syncInFlightRef.current.inFlight
+            );
+        };
+
+        const handleConnect = () => {
+            if (!mountedRef.current) return;
             console.log("PrintNAI live connection established:", socket.id);
             setSocketConnected(true);
-        });
+            void loadOrders(false);
+        };
 
-        socket.on("connect_error", (err) => {
+        const handleConnectError = (err: Error) => {
+            if (!mountedRef.current) return;
             console.error("Socket connection error:", err.message);
             setSocketConnected(false);
-        });
+        };
 
-
-        socket.on("order:status-updated", (update: {
+        const handleStatusUpdate = (update: {
             orderId: string;
             status: string;
             orderNumber?: string;
@@ -569,38 +649,12 @@ function Dashboard({ onLogout }: DashboardProps) {
             | "pending_verification"
             | "verified"
             | "rejected";
+            paymentRejectionReason?: string;
         }) => {
-            const estimatedTime =
-                update.estimatedTimeMinutes ??
-                update.estimated_time_minutes;
-
-            const finalPrice =
-                update.finalPrice ?? update.final_price;
-
-            const estimateStatus =
-                update.estimateStatus ?? update.estimate_status;
-
-            const estimateNote =
-                update.estimateNote ?? update.estimate_note;
-
+            if (!mountedRef.current) return;
+            markSocketRevision();
             setOrders((currentOrders) =>
-                currentOrders.map((order) =>
-                    String(order.id) === String(update.orderId)
-                        ? {
-                            ...order,
-                            status: update.status,
-                            paymentStatus:
-                                update.paymentStatus ?? order.paymentStatus,
-                            finalPrice: finalPrice ?? order.finalPrice,
-                            estimatedTimeMinutes:
-                                estimatedTime ?? order.estimatedTimeMinutes,
-                            estimateStatus:
-                                estimateStatus ?? order.estimateStatus,
-                            estimateNote:
-                                estimateNote ?? order.estimateNote,
-                        }
-                        : order
-                )
+                mergeOrdersWithUpdate(currentOrders, update) as Order[]
             );
 
             setSelectedOrder((currentOrder) => {
@@ -611,28 +665,58 @@ function Dashboard({ onLogout }: DashboardProps) {
                     return currentOrder;
                 }
 
-                return {
-                    ...currentOrder,
-                    status: update.status,
-                    paymentStatus:
-                        update.paymentStatus ?? currentOrder.paymentStatus,
-                    finalPrice: finalPrice ?? currentOrder.finalPrice,
-                    estimatedTimeMinutes:
-                        estimatedTime ?? currentOrder.estimatedTimeMinutes,
-                    estimateStatus:
-                        estimateStatus ?? currentOrder.estimateStatus,
-                    estimateNote:
-                        estimateNote ?? currentOrder.estimateNote,
-                };
+                return mergeOrderUpdate(currentOrder, update);
             });
+        };
+
+        const handleQuoteUpdate = (update: {
+            orderId: string;
+            status?: string;
+            orderNumber?: string;
+            finalPrice?: number;
+            final_price?: number;
+            estimatedTimeMinutes?: number | null;
+            estimated_time_minutes?: number | null;
+            estimateStatus?: "pending" | "sent";
+            estimate_status?: "pending" | "sent";
+            estimateNote?: string;
+            estimate_note?: string;
+        }) => {
+            if (!mountedRef.current) return;
+            markSocketRevision();
+            setOrders((currentOrders) =>
+                mergeOrdersWithUpdate(currentOrders, update) as Order[]
+            );
+
+            setSelectedOrder((currentOrder) => {
+                if (
+                    !currentOrder ||
+                    String(currentOrder.id) !== String(update.orderId)
+                ) {
+                    return currentOrder;
+                }
+
+                return mergeOrderUpdate(currentOrder, update);
+            });
+            if (!syncInFlightRef.current.inFlight) {
+                void loadOrders(false);
+            }
+        };
+
+        const cleanupSocket = bindCustomerOrderSocket(socket, {
+            connect: handleConnect,
+            connectError: handleConnectError,
+            statusUpdate: handleStatusUpdate,
+            quoteUpdate: handleQuoteUpdate,
         });
 
         return () => {
+            mountedRef.current = false;
+            cleanupSocket();
             socket.disconnect();
             socketRef.current = null;
-            setSocketConnected(false);
         };
-    }, []);
+    }, [loadOrders]);
     useEffect(() => {
         if (!socketConnected || !socketRef.current) {
             return;
@@ -642,6 +726,16 @@ function Dashboard({ onLogout }: DashboardProps) {
             socketRef.current?.emit("join:order", String(order.id));
         });
     }, [orders, socketConnected]);
+
+    useEffect(() => {
+        const interval = window.setInterval(() => {
+            void loadOrders(false);
+        }, 15000);
+
+        return () => {
+            window.clearInterval(interval);
+        };
+    }, [loadOrders]);
     /* ============================================================
        LOAD SHOPS
     ============================================================ */
@@ -814,6 +908,8 @@ function Dashboard({ onLogout }: DashboardProps) {
     ============================================================ */
 
     async function handleCreateOrder() {
+        if (orderCreationInFlightRef.current) return;
+
         if (!uploadedFile) {
             alert("Please upload a document first.");
             return;
@@ -867,42 +963,52 @@ function Dashboard({ onLogout }: DashboardProps) {
             return;
         }
 
-        try {
-            const token =
-                localStorage.getItem("printnai_token");
+        const compactPageRanges = (value: string) =>
+            value.trim().replace(/\s+/g, "");
+        const orderRequest = {
+            shopId: String(selectedShop).toLowerCase(),
+            fileId: String(uploadedFile.id).toLowerCase(),
+            copies: Number(copies),
+            paperSize,
+            sides,
+            pageSelection,
+            customPages:
+                pageSelection === "custom"
+                    ? compactPageRanges(customPages)
+                    : undefined,
+            colorPages: colorPages.trim()
+                ? compactPageRanges(colorPages)
+                : undefined,
+            bwPages: bwPages.trim()
+                ? compactPageRanges(bwPages)
+                : undefined,
+            pagesPerSide: Number(pagesPerSide),
+        };
+        const fingerprint = JSON.stringify(orderRequest);
+        let submission = orderSubmissionRef.current;
+        if (!submission || submission.fingerprint !== fingerprint) {
+            submission = {
+                fingerprint,
+                key: `${Date.now().toString(36)}.${globalThis.crypto.randomUUID()}`,
+            };
+            orderSubmissionRef.current = submission;
+        }
 
-            if (!token) {
-                throw new Error(
-                    "Authentication required"
-                );
+        orderCreationInFlightRef.current = true;
+        setCreatingOrder(true);
+
+        try {
+            const data = await createCustomerOrder(
+                orderRequest,
+                submission.key
+            );
+            if (!data.success) {
+                throw new Error(data.message || "Failed to create order");
             }
 
-            const data = await apiRequest(
-                "/orders",
-                {
-                    method: "POST",
-                    headers: {
-                        Authorization: `Bearer ${token}`,
-                    },
-                    body: JSON.stringify({
-                        shopId: selectedShop,
-                        fileId: uploadedFile.id,
-                        copies,
-                        paperSize,
-                        sides,
-                        pageSelection,
-                        customPages:
-                            pageSelection === "custom"
-                                ? customPages
-                                : undefined,
-                        colorPages:
-                            colorPages || undefined,
-                        bwPages:
-                            bwPages || undefined,
-                        pagesPerSide,
-                    }),
-                }
-            );
+            // Clear the key only after the server confirms success; failed or
+            // ambiguous requests retain it for a safe resubmission.
+            orderSubmissionRef.current = null;
 
             alert(
                 `Order placed successfully!\nOrder: ${data.order?.orderNumber ||
@@ -933,6 +1039,9 @@ function Dashboard({ onLogout }: DashboardProps) {
                     ? err.message
                     : "Failed to create order"
             );
+        } finally {
+            orderCreationInFlightRef.current = false;
+            setCreatingOrder(false);
         }
     }
 
@@ -1025,13 +1134,6 @@ function Dashboard({ onLogout }: DashboardProps) {
                 setCustomerLocation(location);
                 setLocationMessage("Location detected successfully.");
                 setLocationLoading(false);
-
-                console.log("Customer GPS:", location);
-                console.log("Customer GPS:", {
-                    latitude: position.coords.latitude,
-                    longitude: position.coords.longitude,
-                    accuracyMeters: position.coords.accuracy,
-                });
             },
             (error) => {
                 setLocationLoading(false);
@@ -2072,6 +2174,7 @@ function Dashboard({ onLogout }: DashboardProps) {
                                         handleCreateOrder
                                     }
                                     disabled={Boolean(
+                                        creatingOrder ||
                                         customPagesError ||
                                         colorPagesError ||
                                         bwPagesError
@@ -2083,7 +2186,9 @@ function Dashboard({ onLogout }: DashboardProps) {
                                         fontSize: "1rem",
                                     }}
                                 >
-                                    🖨️ Place Print Order
+                                    {creatingOrder
+                                        ? "Placing order..."
+                                        : "🖨️ Place Print Order"}
                                 </button>
                             </div>
                         </section>
@@ -2103,7 +2208,7 @@ function Dashboard({ onLogout }: DashboardProps) {
                     </div>
 
                     {loading && <div className="empty-state"><div className="empty-state-icon">⏳</div><h3 className="empty-state-title">Loading your orders...</h3></div>}
-                    {error && !loading && <div role="alert" style={{ padding: 16, background: "#fef2f2", border: "1px solid #fecaca", borderRadius: 12, color: "#b91c1c" }}>⚠️ {error} <button className="btn-secondary" style={{ marginLeft: 12 }} onClick={loadOrders}>Try again</button></div>}
+                    {error && !loading && <div role="alert" style={{ padding: 16, background: "#fef2f2", border: "1px solid #fecaca", borderRadius: 12, color: "#b91c1c" }}>⚠️ {error} <button className="btn-secondary" style={{ marginLeft: 12 }} onClick={() => void loadOrders()}>Try again</button></div>}
 
                     {!loading && !error && (() => {
                         const closedStatuses = ["collected", "cancelled", "rejected", "failed", "expired"];
@@ -2231,19 +2336,42 @@ function Dashboard({ onLogout }: DashboardProps) {
                                 {selectedOrder.status === "awaiting_payment" && (
                                     <div style={{ marginTop: "16px", textAlign: "center" }}>
                                         <h3>Complete Your Payment</h3>
-
-                                        <p>
-                                            Pay ₹{selectedOrder.finalPrice} securely using Razorpay.
-                                        </p>
-
-                                        <button
-                                            onClick={() => setReviewOrder(selectedOrder)}
-                                            disabled={respondingOrderId === selectedOrder.id}
-                                        >
-                                            {respondingOrderId === selectedOrder.id
-                                                ? "Processing..."
-                                                : `Pay ₹${selectedOrder.finalPrice} Now`}
-                                        </button>
+                                        <p>Choose one payment method for this order. The selected method is locked when started.</p>
+                                        {selectedOrder.paymentMethod === "razorpay" ? (
+                                            <button onClick={() => setReviewOrder(selectedOrder)} disabled={respondingOrderId === selectedOrder.id}>Continue with Razorpay</button>
+                                        ) : selectedOrder.paymentMethod === "upi_direct" ? (
+                                            <>
+                                                {!upiDetailsByOrder[selectedOrder.id] ? (
+                                                    <button onClick={() => void loadUpiDetails(selectedOrder)} disabled={respondingOrderId === selectedOrder.id}>Show shop UPI details</button>
+                                                ) : (
+                                                    <section aria-label="Direct UPI payment details" style={{ margin: "12px auto", maxWidth: 480, padding: 16, border: "1px solid #ddd", borderRadius: 10, textAlign: "left" }}>
+                                                        <h4>Pay the shop directly by UPI</h4>
+                                                        <p><strong>Shop:</strong> {upiDetailsByOrder[selectedOrder.id].shopName}</p>
+                                                        <p><strong>Order:</strong> {selectedOrder.orderNumber}</p>
+                                                        <p><strong>Amount:</strong> ₹{upiDetailsByOrder[selectedOrder.id].amount}</p>
+                                                        {upiDetailsByOrder[selectedOrder.id].upiId && <p><strong>UPI ID:</strong> <code>{upiDetailsByOrder[selectedOrder.id].upiId}</code></p>}
+                                                        {upiDetailsByOrder[selectedOrder.id].qrUrl && <img src={upiDetailsByOrder[selectedOrder.id].qrUrl.startsWith("http") ? upiDetailsByOrder[selectedOrder.id].qrUrl : `${API_BASE_URL}${upiDetailsByOrder[selectedOrder.id].qrUrl}`} alt={`UPI payment QR for ${upiDetailsByOrder[selectedOrder.id].shopName}`} style={{ width: 220, maxWidth: "100%" }} />}
+                                                        <p>Transfer directly to this shop. A UTR is a payment claim, not confirmation. The shop must verify receipt.</p>
+                                                        {selectedOrder.paymentStatus === "pending_verification" ? <p role="status">UPI claim submitted. Waiting for shop verification.</p> : (
+                                                            <>
+                                                                {selectedOrder.paymentStatus === "rejected" && <p role="alert">Claim rejected: {selectedOrder.paymentRejectionReason || "Please check your transfer details and submit a new reference."}</p>}
+                                                                <label htmlFor="upi-utr">UPI transaction reference (UTR)</label>
+                                                                <input id="upi-utr" autoComplete="off" maxLength={30} value={upiUtr} onChange={(event) => setUpiUtr(event.target.value)} aria-describedby="upi-utr-help" />
+                                                                <small id="upi-utr-help">Enter the 8–30 character reference from your UPI app. Do not enter a PIN or password.</small>
+                                                                <button type="button" onClick={() => void submitUpiClaim(selectedOrder)} disabled={respondingOrderId === selectedOrder.id || !/^[A-Za-z0-9]{8,30}$/.test(upiUtr.trim())}>
+                                                                    {respondingOrderId === selectedOrder.id ? "Submitting..." : selectedOrder.paymentStatus === "rejected" ? "Submit new UPI claim" : "I paid — submit UTR"}
+                                                                </button>
+                                                            </>
+                                                        )}
+                                                    </section>
+                                                )}
+                                            </>
+                                        ) : (
+                                            <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap" }}>
+                                                <button onClick={() => setReviewOrder(selectedOrder)} disabled={respondingOrderId === selectedOrder.id}>Pay with Razorpay</button>
+                                                <button onClick={() => void loadUpiDetails(selectedOrder)} disabled={respondingOrderId === selectedOrder.id}>{respondingOrderId === selectedOrder.id ? "Loading..." : "Pay shop directly by UPI"}</button>
+                                            </div>
+                                        )}
                                     </div>
                                 )}
 

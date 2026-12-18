@@ -4,8 +4,75 @@ import mongoose from "mongoose";
 import { connectDatabase } from "../database.js";
 import { User } from "../models/User.js";
 import { hashPassword } from "../auth.js";
+import { emitKeypressEvents } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
+
+class PasswordInputInterruptedError extends Error {
+    constructor() {
+        super("Password input interrupted.");
+        this.name = "PasswordInputInterruptedError";
+    }
+}
+
+function readHiddenPassword(prompt: string): Promise<string> {
+    if (!input.isTTY || typeof input.setRawMode !== "function") {
+        return Promise.reject(
+            new Error("Password input requires an interactive terminal.")
+        );
+    }
+
+    return new Promise((resolve, reject) => {
+        let password = "";
+        const wasRaw = input.isRaw;
+
+        const cleanup = () => {
+            input.removeListener("keypress", onKeypress);
+            input.removeListener("close", onClose);
+            input.setRawMode(wasRaw);
+        };
+
+        const onClose = () => {
+            cleanup();
+            output.write("\n");
+            reject(new PasswordInputInterruptedError());
+        };
+
+        const onKeypress = (
+            character: string,
+            key: { name?: string; ctrl?: boolean; meta?: boolean }
+        ) => {
+            if (
+                key.ctrl &&
+                (key.name === "c" || key.name === "d")
+            ) {
+                cleanup();
+                output.write("\n");
+                reject(new PasswordInputInterruptedError());
+            } else if (key.name === "return" || key.name === "enter") {
+                cleanup();
+                output.write("\n");
+                resolve(password);
+            } else if (key.name === "backspace") {
+                password = Array.from(password).slice(0, -1).join("");
+            } else if (!key.ctrl && !key.meta && character) {
+                password += character;
+            }
+        };
+
+        try {
+            emitKeypressEvents(input);
+            input.setRawMode(true);
+            input.on("keypress", onKeypress);
+            input.on("close", onClose);
+            output.write(prompt);
+            input.resume();
+        } catch (error) {
+            cleanup();
+            reject(error);
+        }
+    });
+}
 
 async function createAdmin() {
     const rl = createInterface({ input, output });
@@ -19,7 +86,8 @@ async function createAdmin() {
         const email = (await rl.question("Admin email: "))
             .trim()
             .toLowerCase();
-        const password = await rl.question("Admin password: ");
+        rl.close();
+        const password = await readHiddenPassword("Admin password: ");
 
         if (!name || !email || password.length < 12) {
             throw new Error(
@@ -51,8 +119,13 @@ async function createAdmin() {
         console.log("Role:", admin.role);
 
     } catch (error) {
-        console.error("\nAdmin setup failed:", error);
-        process.exitCode = 1;
+        if (error instanceof PasswordInputInterruptedError) {
+            console.error("\nAdmin setup interrupted.");
+            process.exitCode = 130;
+        } else {
+            console.error("\nAdmin setup failed:", error);
+            process.exitCode = 1;
+        }
     } finally {
         rl.close();
         await mongoose.disconnect();

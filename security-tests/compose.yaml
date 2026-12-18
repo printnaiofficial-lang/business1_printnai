@@ -1,0 +1,26 @@
+name: printnai-security-tests
+
+services:
+  mongodb:
+    image: mongo:8.0
+    container_name: printnai-security-test-mongo
+    restart: "no"
+    command: ["mongod", "--bind_ip_all", "--port", "27018"]
+    ports:
+      - "127.0.0.1:27018:27018"
+    labels:
+      com.printnai.security-test: "printnai-security-tests"
+      com.printnai.disposable: "true"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "mongosh",
+          "--quiet",
+          "mongodb://127.0.0.1:27018/admin",
+          "--eval",
+          "quit(db.adminCommand({ping:1}).ok === 1 ? 0 : 1)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 12
