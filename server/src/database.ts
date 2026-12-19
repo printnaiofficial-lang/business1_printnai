@@ -198,10 +198,32 @@ export async function connectDatabase(
         }
 
         console.log("MongoDB connected successfully");
-    } catch {
-        console.error(
-            "MongoDB connection failed. Check database availability and configuration."
-        );
-        process.exit(1);
+    } catch (error: unknown) {
+        const sanitize = (value: string): string =>
+            value
+                .split(mongoUri)
+                .join("[REDACTED_MONGODB_URI]")
+                .replace(
+                    /mongodb(?:\+srv)?:\/\/[^\s"'<>]+/gi,
+                    "[REDACTED_MONGODB_URI]"
+                );
+        const mongoError = error instanceof Error ? error : undefined;
+        const cause =
+            mongoError?.cause instanceof Error
+                ? {
+                      name: sanitize(mongoError.cause.name),
+                      message: sanitize(mongoError.cause.message),
+                  }
+                : undefined;
+
+        console.error("MongoDB connection failed:", {
+            name: sanitize(mongoError?.name ?? typeof error),
+            message: sanitize(
+                mongoError?.message ?? "Non-Error value thrown"
+            ),
+            cause,
+        });
+
+        throw error;
     }
 }
