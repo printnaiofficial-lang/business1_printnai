@@ -27,6 +27,88 @@ type ConnectDatabaseDependencies = {
     connect?: MongoConnector;
 };
 
+function getMongoUriRedactionValues(uri: string): Array<{
+    value: string;
+    replacement: string;
+}> {
+    const values: Array<{ value: string; replacement: string }> = [];
+    const addValue = (value: string, replacement: string): void => {
+        if (value) {
+            values.push({ value, replacement });
+        }
+    };
+    const addCredential = (value: string): void => {
+        addValue(value, "[REDACTED_MONGODB_CREDENTIAL]");
+        try {
+            addValue(
+                decodeURIComponent(value),
+                "[REDACTED_MONGODB_CREDENTIAL]"
+            );
+        } catch (error) {
+            if (!(error instanceof URIError)) {
+                throw error;
+            }
+        }
+    };
+
+    const schemeEnd = uri.indexOf("://");
+    const authorityStart = schemeEnd === -1 ? -1 : schemeEnd + 3;
+    const pathStart = authorityStart === -1
+        ? -1
+        : uri.indexOf("/", authorityStart);
+    const queryStart = uri.indexOf("?");
+    const authorityEnd = [
+        pathStart,
+        queryStart,
+        uri.indexOf("#"),
+    ].filter((index) => index >= 0).sort((left, right) => left - right)[0]
+        ?? uri.length;
+    const authority = authorityStart === -1
+        ? ""
+        : uri.slice(authorityStart, authorityEnd);
+    const atIndex = authority.lastIndexOf("@");
+    const userInfo = atIndex === -1 ? "" : authority.slice(0, atIndex);
+    const endpoint = atIndex === -1
+        ? authority
+        : authority.slice(atIndex + 1);
+
+    if (userInfo) {
+        const separator = userInfo.indexOf(":");
+        const username = separator === -1
+            ? userInfo
+            : userInfo.slice(0, separator);
+        const password = separator === -1
+            ? ""
+            : userInfo.slice(separator + 1);
+        addCredential(username);
+        addCredential(password);
+    }
+
+    for (const host of endpoint.split(",")) {
+        addValue(host, "[REDACTED_MONGODB_ENDPOINT]");
+    }
+
+    if (pathStart >= 0) {
+        const database = uri
+            .slice(pathStart + 1)
+            .split(/[/?#]/, 1)[0];
+        addValue(database, "[REDACTED_MONGODB_DATABASE]");
+    }
+
+    if (queryStart >= 0) {
+        const query = uri.slice(queryStart + 1).split("#", 1)[0];
+        new URLSearchParams(query).forEach((value, name) => {
+            if (
+                /auth|user|pass|pwd|token|secret|credential|key/i.test(name)
+            ) {
+                addValue(value, "[REDACTED_MONGODB_CREDENTIAL]");
+            }
+        });
+    }
+
+    return values.sort((left, right) => right.value.length - left.value.length);
+}
+
 function getMongoUri(env: NodeJS.ProcessEnv): string {
     const securityTestRequested =
         env.SECURITY_TEST_ENABLED !== undefined ||
@@ -199,6 +281,7 @@ export async function connectDatabase(
 
         console.log("MongoDB connected successfully");
     } catch (error: unknown) {
+        const redactionValues = getMongoUriRedactionValues(mongoUri);
         const sanitize = (value: string): string =>
             value
                 .split(mongoUri)
@@ -206,23 +289,65 @@ export async function connectDatabase(
                 .replace(
                     /mongodb(?:\+srv)?:\/\/[^\s"'<>]+/gi,
                     "[REDACTED_MONGODB_URI]"
+                )
+                .replace(
+                    /(\b[\w.-]*(?:username|user|password|passwd|pwd|token|secret|credentials?|auth(?:source|mechanism(?:properties)?)?|api[_-]?key|access[_-]?key|connection[_-]?(?:string|uri|url)|uri|url)[\w.-]*\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+                    "$1[REDACTED_MONGODB_CREDENTIAL]"
                 );
+        const sanitizeSensitiveValues = (value: string): string =>
+            redactionValues.reduce(
+                (sanitized, { value: sensitiveValue, replacement }) => {
+                    if (sensitiveValue.length >= 3) {
+                        return sanitized
+                            .split(sensitiveValue)
+                            .join(replacement);
+                    }
+
+                    const escapedValue = sensitiveValue.replace(
+                        /[.*+?^${}()|[\]\\]/g,
+                        "\\$&"
+                    );
+                    const token = new RegExp(
+                        `(^|[^A-Za-z0-9_])${escapedValue}(?=$|[^A-Za-z0-9_])`,
+                        "g"
+                    );
+                    return sanitized.replace(token, `$1${replacement}`);
+                },
+                sanitize(value)
+            );
         const mongoError = error instanceof Error ? error : undefined;
+        const errorCode =
+            mongoError && "code" in mongoError
+                ? mongoError.code
+                : undefined;
         const cause =
             mongoError?.cause instanceof Error
                 ? {
-                      name: sanitize(mongoError.cause.name),
-                      message: sanitize(mongoError.cause.message),
+                      name: sanitizeSensitiveValues(mongoError.cause.name),
+                      message: sanitizeSensitiveValues(
+                          mongoError.cause.message
+                      ),
                   }
                 : undefined;
 
-        console.error("MongoDB connection failed:", {
-            name: sanitize(mongoError?.name ?? typeof error),
-            message: sanitize(
-                mongoError?.message ?? "Non-Error value thrown"
-            ),
-            cause,
-        });
+        console.error(
+            "MongoDB connection failed:",
+            JSON.stringify({
+                name: sanitizeSensitiveValues(
+                    mongoError?.name ?? typeof error
+                ),
+                code:
+                    typeof errorCode === "string"
+                        ? sanitizeSensitiveValues(errorCode)
+                        : typeof errorCode === "number"
+                          ? errorCode
+                          : undefined,
+                message: sanitizeSensitiveValues(
+                    mongoError?.message ?? "Non-Error value thrown"
+                ),
+                cause,
+            })
+        );
 
         throw error;
     }

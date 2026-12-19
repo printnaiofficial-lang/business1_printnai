@@ -83,7 +83,7 @@ async function start(): Promise<void> {
     await import("./app.js");
 }
 
-void start().catch((error: unknown) => {
-    console.error("Failed to initialize PrintNAI server:", error);
+void start().catch(() => {
+    console.error("Failed to initialize PrintNAI server.");
     process.exit(1);
 });

@@ -270,8 +270,8 @@ async function startServer() {
         } else {
             httpServer.listen(PORT, onListening);
         }
-    } catch (error) {
-        console.error("Failed to start PrintNAI server:", error);
+    } catch {
+        console.error("Failed to start PrintNAI server.");
         process.exit(1);
     }
 }
