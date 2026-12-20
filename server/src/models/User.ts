@@ -11,6 +11,7 @@ export interface IUser extends Document {
     email: string;
     phone?: string;
     passwordHash: string;
+    googleId?: string;
     role: UserRole;
     isActive: boolean;
     createdAt: Date;
@@ -41,6 +42,12 @@ const userSchema = new Schema<IUser>(
         passwordHash: {
             type: String,
             required: true,
+        },
+
+        googleId: {
+            type: String,
+            unique: true,
+            sparse: true,
         },
 
         role: {

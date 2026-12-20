@@ -3,6 +3,26 @@ export const API_BASE_URL = (
 ).replace(/\/+$/, "");
 const API_ROOT_URL = `${API_BASE_URL}/api`;
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function requireCustomerToken(response: unknown): string {
+    if (!isRecord(response) || !isRecord(response.user)) {
+        throw new Error("PrintNAI returned an invalid sign-in response.");
+    }
+
+    if (response.user.role !== "customer") {
+        throw new Error("This account cannot sign in to Customer Web.");
+    }
+
+    if (typeof response.token !== "string" || !response.token) {
+        throw new Error("PrintNAI did not return a sign-in token.");
+    }
+
+    return response.token;
+}
+
 export async function apiRequest(
     endpoint: string,
     options: RequestInit = {}
@@ -49,6 +69,13 @@ export async function registerCustomer(
             email,
             password,
         }),
+    });
+}
+
+export async function loginWithGoogle(credential: string) {
+    return apiRequest("/auth/google/customer", {
+        method: "POST",
+        body: JSON.stringify({ credential }),
     });
 }
 
