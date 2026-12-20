@@ -89,6 +89,7 @@ export function createExpressCorsOptions(
         allowedHeaders: [
             "Authorization",
             "Content-Type",
+            "Idempotency-Key",
             "x-owner-verification",
         ],
         credentials: false,

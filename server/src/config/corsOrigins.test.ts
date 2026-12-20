@@ -186,7 +186,7 @@ test("Express allows configured origins and omits credential permission", async 
                 Origin: productionOrigin,
                 "Access-Control-Request-Method": "POST",
                 "Access-Control-Request-Headers":
-                    "authorization,content-type",
+                    "authorization,content-type,idempotency-key",
             },
         });
         assert.equal(preflight.status, 204);
@@ -197,6 +197,10 @@ test("Express allows configured origins and omits credential permission", async 
         assert.equal(
             preflight.headers.get("access-control-allow-credentials"),
             null
+        );
+        assert.match(
+            preflight.headers.get("access-control-allow-headers") ?? "",
+            /Idempotency-Key/i
         );
     });
 });
