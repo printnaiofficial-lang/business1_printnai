@@ -1,5 +1,13 @@
 import { useEffect, useState } from "react";
-import { API_BASE_URL, login, registerCustomer } from "./api";
+import { GoogleLogin, type CredentialResponse } from "@react-oauth/google";
+import {
+    API_BASE_URL,
+    login,
+    loginWithGoogle,
+    registerCustomer,
+    requireCustomerToken,
+} from "./api";
+import { GOOGLE_CLIENT_ID } from "./googleIdentity";
 
 type LoginProps = {
     onAuthenticated?: () => void;
@@ -15,6 +23,9 @@ function Login({ onAuthenticated }: LoginProps) {
     const [message, setMessage] = useState("");
     const [successMessage, setSuccessMessage] = useState("");
     const [loading, setLoading] = useState(false);
+    const [googleLoading, setGoogleLoading] = useState(false);
+    const [googleSuccessPending, setGoogleSuccessPending] = useState(false);
+    const isBusy = loading || googleLoading;
 
     // Important:
     // Start with false. We first check whether the saved token is valid.
@@ -161,8 +172,46 @@ function Login({ onAuthenticated }: LoginProps) {
         }
     }
 
+    async function handleGoogleSuccess(
+        credentialResponse: CredentialResponse
+    ) {
+        if (!credentialResponse.credential) {
+            setMessage("Google did not return a sign-in credential. Please try again.");
+            return;
+        }
+
+        try {
+            setGoogleLoading(true);
+            setMessage("");
+            setSuccessMessage("");
+
+            const token = requireCustomerToken(
+                await loginWithGoogle(credentialResponse.credential)
+            );
+
+            localStorage.setItem("printnai_token", token);
+            setSuccessMessage("Google sign-in successful. Opening your account...");
+            setGoogleSuccessPending(true);
+        } catch (error) {
+            setMessage(
+                error instanceof Error
+                    ? error.message
+                    : "Google sign-in failed. Please try again."
+            );
+        } finally {
+            setGoogleLoading(false);
+        }
+    }
+
+    function handleGoogleError() {
+        setGoogleLoading(false);
+        setMessage(
+            "Google sign-in was cancelled or could not be completed. Try again or use email and password."
+        );
+    }
+
     function switchForm() {
-        if (loading) return;
+        if (isBusy) return;
         setIsRegistering((current) => !current);
         setMessage("");
         setSuccessMessage("");
@@ -176,6 +225,42 @@ function Login({ onAuthenticated }: LoginProps) {
 
     if (checkingSession || loggedIn) {
         return null;
+    }
+
+    if (googleSuccessPending) {
+        return (
+            <div
+                style={{
+                    maxWidth: 420,
+                    margin: "80px auto",
+                    padding: 24,
+                    textAlign: "center",
+                    fontFamily: "Arial, sans-serif",
+                }}
+            >
+                <p role="status">{successMessage}</p>
+                <button
+                    type="button"
+                    onClick={() => {
+                        setLoggedIn(true);
+                        onAuthenticated?.();
+                    }}
+                    style={{
+                        width: "100%",
+                        padding: 12,
+                        background: "#02C39A",
+                        color: "white",
+                        border: "none",
+                        borderRadius: 8,
+                        cursor: "pointer",
+                        fontSize: 16,
+                        fontWeight: "bold",
+                    }}
+                >
+                    Continue to PrintNAI
+                </button>
+            </div>
+        );
     }
 
     // ============================================================
@@ -208,7 +293,7 @@ function Login({ onAuthenticated }: LoginProps) {
                         autoComplete="name"
                         maxLength={100}
                         required
-                        disabled={loading}
+                        disabled={isBusy}
                         style={{
                             width: "100%",
                             padding: 12,
@@ -226,7 +311,7 @@ function Login({ onAuthenticated }: LoginProps) {
                     onChange={(e) => setEmail(e.target.value)}
                     autoComplete="email"
                     required
-                    disabled={loading}
+                    disabled={isBusy}
                     style={{
                         width: "100%",
                         padding: 12,
@@ -251,7 +336,7 @@ function Login({ onAuthenticated }: LoginProps) {
                     autoComplete={isRegistering ? "new-password" : "current-password"}
                     minLength={isRegistering ? 8 : undefined}
                     required
-                    disabled={loading}
+                    disabled={isBusy}
                     style={{
                         width: "100%",
                         padding: 12,
@@ -273,7 +358,7 @@ function Login({ onAuthenticated }: LoginProps) {
                         autoComplete="new-password"
                         minLength={8}
                         required
-                        disabled={loading}
+                        disabled={isBusy}
                         style={{
                             width: "100%",
                             padding: 12,
@@ -287,7 +372,7 @@ function Login({ onAuthenticated }: LoginProps) {
 
                 <button
                     type="submit"
-                    disabled={loading}
+                    disabled={isBusy}
                     style={{
                         width: "100%",
                         padding: 12,
@@ -296,7 +381,7 @@ function Login({ onAuthenticated }: LoginProps) {
                         color: "white",
                         border: "none",
                         borderRadius: 8,
-                        cursor: loading
+                        cursor: isBusy
                             ? "not-allowed"
                             : "pointer",
                         fontSize: 16,
@@ -306,22 +391,87 @@ function Login({ onAuthenticated }: LoginProps) {
                 >
                     {loading
                         ? (isRegistering ? "Creating account..." : "Logging in...")
-                        : (isRegistering ? "Create account" : "Login")}
+                        : googleLoading
+                            ? "Signing in..."
+                            : (isRegistering ? "Create account" : "Login")}
                 </button>
             </form>
+
+            <div
+                aria-hidden="true"
+                style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 12,
+                    margin: "20px 0",
+                    color: "#64748B",
+                    fontSize: 14,
+                }}
+            >
+                <span style={{ height: 1, flex: 1, background: "#CBD5E1" }} />
+                or continue with
+                <span style={{ height: 1, flex: 1, background: "#CBD5E1" }} />
+            </div>
+
+            <div
+                aria-busy={googleLoading}
+                style={{ display: "flex", justifyContent: "center", minHeight: 40 }}
+            >
+                {isBusy ? (
+                    <p role="status" style={{ margin: 0 }}>
+                        {googleLoading
+                            ? "Signing in with Google..."
+                            : (isRegistering
+                                ? "Creating account..."
+                                : "Logging in...")}
+                    </p>
+                ) : GOOGLE_CLIENT_ID ? (
+                    <GoogleLogin
+                        onSuccess={handleGoogleSuccess}
+                        onError={handleGoogleError}
+                        useOneTap
+                        context={isRegistering ? "signup" : "signin"}
+                        promptMomentNotification={(notification) => {
+                            if (
+                                notification.isSkippedMoment() &&
+                                ["user_cancel", "tap_outside"].includes(
+                                    notification.getSkippedReason()
+                                )
+                            ) {
+                                setMessage(
+                                    "Google sign-in was cancelled. You can try again or use email and password."
+                                );
+                            }
+                        }}
+                        click_listener={() => {
+                            setMessage("");
+                            setSuccessMessage("");
+                        }}
+                        theme="outline"
+                        size="large"
+                        text="continue_with"
+                        shape="rectangular"
+                        width="372"
+                    />
+                ) : (
+                    <p role="status" style={{ margin: 0 }}>
+                        Google sign-in is unavailable. Use email and password instead.
+                    </p>
+                )}
+            </div>
 
             <p style={{ marginTop: 16, textAlign: "center" }}>
                 {isRegistering ? "Already have an account? " : "New to PrintNAI? "}
                 <button
                     type="button"
                     onClick={switchForm}
-                    disabled={loading}
+                    disabled={isBusy}
                     style={{
                         border: 0,
                         padding: 0,
                         background: "transparent",
                         color: "#0F766E",
-                        cursor: loading ? "not-allowed" : "pointer",
+                        cursor: isBusy ? "not-allowed" : "pointer",
                         fontWeight: "bold",
                     }}
                 >

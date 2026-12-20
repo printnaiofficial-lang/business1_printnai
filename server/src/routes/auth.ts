@@ -1,9 +1,11 @@
 import { Router } from "express";
+import { randomBytes } from "node:crypto";
 import { OAuth2Client } from "google-auth-library";
 
 import { authenticate } from "../middleware/auth.js";
 import type { AuthRequest } from "../middleware/auth.js";
 import { User } from "../models/User.js";
+import type { IUser } from "../models/User.js";
 import { Shop } from "../models/Shop.js";
 import { recordAdminActivity } from "../services/adminActivityLog.js";
 import {
@@ -57,6 +59,88 @@ if (securityTestModeRequested && !securityTestMode) {
 const googleClient = securityTestMode
     ? undefined
     : new OAuth2Client();
+
+class GoogleCustomerAccountConflict extends Error {}
+
+function isDuplicateKeyError(error: unknown): boolean {
+    return (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === 11000
+    );
+}
+
+function requireGoogleCustomer(
+    user: IUser,
+    googleId: string
+): IUser {
+    if (
+        !user.isActive ||
+        user.role !== "customer" ||
+        (user.googleId && user.googleId !== googleId)
+    ) {
+        throw new GoogleCustomerAccountConflict();
+    }
+
+    return user;
+}
+
+async function findGoogleCustomer(googleId: string): Promise<IUser | null> {
+    return User.findOne({ googleId }).maxTimeMS(AUTH_QUERY_MAX_TIME_MS);
+}
+
+async function resolveGoogleCustomer(
+    googleId: string,
+    email: string,
+    name: string
+): Promise<IUser> {
+    let user = await findGoogleCustomer(googleId);
+    if (user) {
+        return requireGoogleCustomer(user, googleId);
+    }
+
+    user = await User.findOne({ email }).maxTimeMS(AUTH_QUERY_MAX_TIME_MS);
+    if (user) {
+        throw new GoogleCustomerAccountConflict();
+    }
+
+    const passwordHash = await hashPassword(
+        randomBytes(32).toString("base64url")
+    );
+
+    try {
+        return await User.create({
+            name,
+            email,
+            passwordHash,
+            googleId,
+            role: "customer",
+            isActive: true,
+        });
+    } catch (error) {
+        if (!isDuplicateKeyError(error)) {
+            throw error;
+        }
+
+        const concurrentlyCreatedGoogleUser =
+            await findGoogleCustomer(googleId);
+        if (concurrentlyCreatedGoogleUser) {
+            return requireGoogleCustomer(
+                concurrentlyCreatedGoogleUser,
+                googleId
+            );
+        }
+
+        const concurrentlyCreatedEmailUser = await User.findOne({ email })
+            .maxTimeMS(AUTH_QUERY_MAX_TIME_MS);
+        if (concurrentlyCreatedEmailUser) {
+            throw new GoogleCustomerAccountConflict();
+        }
+
+        throw new GoogleCustomerAccountConflict();
+    }
+}
 
 // ============================================================
 // CUSTOMER REGISTRATION
@@ -623,5 +707,131 @@ router.post("/google", googleLoginRateLimit, async (req, res) => {
         });
     }
 });
+
+router.post(
+    "/google/customer",
+    googleLoginRateLimit,
+    async (req, res) => {
+        if (securityTestMode || !googleClient) {
+            return res.status(503).json({
+                success: false,
+                message: "Google authentication is unavailable.",
+            });
+        }
+
+        const body = req.body;
+        if (
+            typeof body !== "object" ||
+            body === null ||
+            Array.isArray(body) ||
+            Object.keys(body).some((key) => key !== "credential")
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Only a Google credential is allowed.",
+            });
+        }
+
+        const credential = (body as Record<string, unknown>).credential;
+        if (
+            typeof credential !== "string" ||
+            credential.length === 0 ||
+            credential.length > 16_384
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "A valid Google credential is required.",
+            });
+        }
+
+        const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim();
+        if (!googleClientId) {
+            return res.status(503).json({
+                success: false,
+                message: "Google sign-in is not configured.",
+            });
+        }
+
+        let payload;
+        try {
+            const ticket = await googleClient.verifyIdToken({
+                idToken: credential,
+                audience: googleClientId,
+            });
+            payload = ticket.getPayload();
+        } catch {
+            return res.status(401).json({
+                success: false,
+                message: "Google sign-in could not verify your account.",
+            });
+        }
+
+        const email =
+            typeof payload?.email === "string"
+                ? payload.email.trim().toLowerCase()
+                : "";
+        const googleId =
+            typeof payload?.sub === "string" ? payload.sub.trim() : "";
+
+        if (
+            !payload ||
+            payload.email_verified !== true ||
+            !googleId ||
+            googleId.length > 255 ||
+            email.length > 254 ||
+            !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+        ) {
+            return res.status(401).json({
+                success: false,
+                message: "A verified Google account is required.",
+            });
+        }
+
+        const claimedName =
+            typeof payload.name === "string" ? payload.name.trim() : "";
+        const name = (
+            claimedName || email.slice(0, email.indexOf("@"))
+        ).slice(0, 100);
+
+        try {
+            const user = await resolveGoogleCustomer(
+                googleId,
+                email,
+                name
+            );
+            const token = createToken(user._id.toString(), user.role);
+
+            return res.status(200).json({
+                success: true,
+                message: "Google sign-in successful.",
+                token,
+                user: {
+                    id: user._id,
+                    name: user.name,
+                    email: user.email,
+                    phone: user.phone,
+                    role: user.role,
+                },
+            });
+        } catch (error) {
+            if (
+                error instanceof GoogleCustomerAccountConflict ||
+                isDuplicateKeyError(error)
+            ) {
+                return res.status(409).json({
+                    success: false,
+                    message:
+                        "This Google account cannot be linked to the PrintNAI account. Sign in with email and password or contact support.",
+                });
+            }
+
+            console.error("Customer Google sign-in account processing failed.");
+            return res.status(500).json({
+                success: false,
+                message: "Google sign-in failed. Please try again.",
+            });
+        }
+    }
+);
 
 export default router;
