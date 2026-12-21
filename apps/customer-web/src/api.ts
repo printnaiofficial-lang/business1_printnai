@@ -3,6 +3,8 @@ export const API_BASE_URL = (
 ).replace(/\/+$/, "");
 const API_ROOT_URL = `${API_BASE_URL}/api`;
 
+export type SavedSessionStatus = "valid" | "invalid" | "unavailable";
+
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -21,6 +23,45 @@ export function requireCustomerToken(response: unknown): string {
     }
 
     return response.token;
+}
+
+export async function checkSavedSession(
+    token: string,
+    fetchSession: typeof fetch = fetch
+): Promise<SavedSessionStatus> {
+    try {
+        const response = await fetchSession(`${API_ROOT_URL}/auth/me`, {
+            method: "GET",
+            headers: {
+                Authorization: `Bearer ${token}`,
+            },
+        });
+
+        if (response.status === 401 || response.status === 404) {
+            return "invalid";
+        }
+
+        if (!response.ok) {
+            return "unavailable";
+        }
+
+        const data = await response.json();
+        if (!isRecord(data) || !isRecord(data.user)) {
+            return "unavailable";
+        }
+
+        if (typeof data.user.role !== "string") {
+            return "unavailable";
+        }
+
+        if (data.user.role !== "customer") {
+            return "invalid";
+        }
+
+        return data.success === true ? "valid" : "unavailable";
+    } catch {
+        return "unavailable";
+    }
 }
 
 export async function apiRequest(

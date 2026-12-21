@@ -22,6 +22,13 @@ type FetchRecord = {
     url: string;
     method: string;
     body: BodyInit | null | undefined;
+    authorization: string | null;
+};
+
+type BrowserStorage = {
+    getItem(key: string): string | null;
+    setItem(key: string, value: string): void;
+    removeItem(key: string): void;
 };
 
 const loginSource = fileURLToPath(
@@ -161,6 +168,9 @@ function createGoogleTestPlugin(harnessKey: string): Plugin {
                                         },
                                     ];
                                 }
+                                export function useCallback(callback) {
+                                    return callback;
+                                }
                                 export function useEffect(effect) {
                                     effects.push(effect);
                                 }
@@ -238,11 +248,15 @@ async function loadLogin(clientId: string): Promise<{
     };
 }
 
-function mountLogin(Login: LoginComponent, harness: HookHarness): {
+function mountLogin(
+    Login: LoginComponent,
+    harness: HookHarness,
+    onAuthenticated: () => void = () => undefined
+): {
     render(): unknown;
     tree: unknown;
 } {
-    const props = { onAuthenticated: () => undefined };
+    const props = { onAuthenticated };
     harness.beginRender();
     Login(props);
     harness.runEffects();
@@ -260,7 +274,7 @@ function mountLogin(Login: LoginComponent, harness: HookHarness): {
 }
 
 async function withBrowserGlobals(
-    run: (requests: FetchRecord[]) => Promise<void>,
+    run: (requests: FetchRecord[], storage: BrowserStorage) => Promise<void>,
     respond: () => Promise<Response>
 ): Promise<void> {
     const originalFetch = globalThis.fetch;
@@ -269,26 +283,28 @@ async function withBrowserGlobals(
         "localStorage"
     );
     const values = new Map<string, string>();
+    const storage: BrowserStorage = {
+        getItem: (key) => values.get(key) ?? null,
+        setItem: (key, value) => values.set(key, value),
+        removeItem: (key) => values.delete(key),
+    };
     const requests: FetchRecord[] = [];
     Object.defineProperty(globalThis, "localStorage", {
         configurable: true,
-        value: {
-            getItem: (key: string) => values.get(key) ?? null,
-            setItem: (key: string, value: string) => values.set(key, value),
-            removeItem: (key: string) => values.delete(key),
-        },
+        value: storage,
     });
     globalThis.fetch = async (input, init) => {
         requests.push({
             url: String(input),
             method: init?.method ?? "GET",
             body: init?.body,
+            authorization: new Headers(init?.headers).get("Authorization"),
         });
         return respond();
     };
 
     try {
-        await run(requests);
+        await run(requests, storage);
     } finally {
         globalThis.fetch = originalFetch;
         if (originalStorage) {
@@ -297,6 +313,10 @@ async function withBrowserGlobals(
             Reflect.deleteProperty(globalThis, "localStorage");
         }
     }
+}
+
+async function flushPendingSessionCheck(): Promise<void> {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
 test("Google button is rendered only when VITE_GOOGLE_CLIENT_ID is configured", async () => {
@@ -388,4 +408,305 @@ test("failed Google authentication displays the API error", async () => {
                 { status: 401 }
             )
     );
+});
+
+test("Google login restores the same customer session after a browser refresh", async () => {
+    await withBrowserGlobals(
+        async (requests, storage) => {
+            let authenticationCount = 0;
+            const { Login, harness } = await loadLogin("test-client-id");
+            const mounted = mountLogin(Login, harness, () => {
+                authenticationCount += 1;
+            });
+            const googleButton = findElement(mounted.tree, isGoogleButton);
+            assert.ok(googleButton);
+
+            const onSuccess = googleButton.props.onSuccess as (
+                response: { credential: string }
+            ) => Promise<void>;
+            await onSuccess({ credential: "synthetic-google-id-token" });
+            assert.equal(storage.getItem("printnai_token"), "google-customer-jwt");
+            assert.equal(authenticationCount, 0);
+
+            const continueButton = findElement(
+                mounted.render(),
+                (element) =>
+                    element.type === "button" &&
+                    getText(element).includes("Continue to PrintNAI")
+            );
+            assert.ok(continueButton);
+            (continueButton.props.onClick as () => void)();
+            assert.equal(authenticationCount, 1);
+
+            const refreshed = await loadLogin("test-client-id");
+            mountLogin(refreshed.Login, refreshed.harness, () => {
+                authenticationCount += 1;
+            });
+            await flushPendingSessionCheck();
+
+            assert.equal(authenticationCount, 2);
+            assert.equal(requests.length, 2);
+            assert.equal(requests[0].method, "POST");
+            assert.match(requests[0].url, /\/auth\/google\/customer$/);
+            assert.equal(requests[1].method, "GET");
+            assert.match(requests[1].url, /\/api\/auth\/me$/);
+            assert.equal(
+                requests[1].authorization,
+                "Bearer google-customer-jwt"
+            );
+            assert.equal(storage.getItem("printnai_token"), "google-customer-jwt");
+        },
+        (() => {
+            const responses = [
+                Response.json({
+                    success: true,
+                    token: "google-customer-jwt",
+                    user: { role: "customer" },
+                }),
+                Response.json({
+                    success: true,
+                    user: { role: "customer" },
+                }),
+            ];
+            let responseIndex = 0;
+            return async () => {
+                const response = responses[responseIndex++];
+                assert.ok(response);
+                return response;
+            };
+        })()
+    );
+});
+
+test("password login restores the same customer session after a browser refresh", async () => {
+    await withBrowserGlobals(
+        async (requests, storage) => {
+            let authenticationCount = 0;
+            const { Login, harness } = await loadLogin("test-client-id");
+            const mounted = mountLogin(Login, harness, () => {
+                authenticationCount += 1;
+            });
+            const emailInput = findElement(
+                mounted.render(),
+                (element) =>
+                    element.type === "input" && element.props.type === "email"
+            );
+            const passwordInput = findElement(
+                mounted.render(),
+                (element) =>
+                    element.type === "input" && element.props.type === "password"
+            );
+            assert.ok(emailInput);
+            assert.ok(passwordInput);
+            (
+                emailInput.props.onChange as (
+                    event: { target: { value: string } }
+                ) => void
+            )({ target: { value: "customer@example.test" } });
+            (
+                passwordInput.props.onChange as (
+                    event: { target: { value: string } }
+                ) => void
+            )({ target: { value: "synthetic-password" } });
+
+            const form = findElement(
+                mounted.render(),
+                (element) => element.type === "form"
+            );
+            assert.ok(form);
+            await (
+                form.props.onSubmit as (
+                    event: { preventDefault(): void }
+                ) => Promise<void>
+            )({ preventDefault: () => undefined });
+            assert.equal(storage.getItem("printnai_token"), "password-customer-jwt");
+            assert.equal(authenticationCount, 1);
+
+            const refreshed = await loadLogin("test-client-id");
+            mountLogin(refreshed.Login, refreshed.harness, () => {
+                authenticationCount += 1;
+            });
+            await flushPendingSessionCheck();
+
+            assert.equal(authenticationCount, 2);
+            assert.equal(requests.length, 2);
+            assert.match(requests[0].url, /\/api\/auth\/login$/);
+            assert.match(requests[1].url, /\/api\/auth\/me$/);
+            assert.equal(
+                requests[1].authorization,
+                "Bearer password-customer-jwt"
+            );
+        },
+        (() => {
+            const responses = [
+                Response.json({
+                    success: true,
+                    token: "password-customer-jwt",
+                    user: { role: "customer" },
+                }),
+                Response.json({
+                    success: true,
+                    user: { role: "customer" },
+                }),
+            ];
+            let responseIndex = 0;
+            return async () => {
+                const response = responses[responseIndex++];
+                assert.ok(response);
+                return response;
+            };
+        })()
+    );
+});
+
+test("a temporary session-check failure preserves the token and Retry restores the customer session", async () => {
+    await withBrowserGlobals(
+        async (requests, storage) => {
+            storage.setItem("printnai_token", "customer-jwt");
+            let authenticationCount = 0;
+            const { Login, harness } = await loadLogin("test-client-id");
+            const mounted = mountLogin(Login, harness, () => {
+                authenticationCount += 1;
+            });
+            await flushPendingSessionCheck();
+
+            const unavailableTree = mounted.render();
+            assert.match(getText(unavailableTree), /couldn't verify your saved session/i);
+            assert.equal(
+                findElement(unavailableTree, (element) => element.type === "form"),
+                undefined
+            );
+            assert.equal(storage.getItem("printnai_token"), "customer-jwt");
+            assert.equal(authenticationCount, 0);
+
+            const retryButton = findElement(
+                unavailableTree,
+                (element) =>
+                    element.type === "button" && getText(element) === "Retry"
+            );
+            assert.ok(retryButton);
+            await (retryButton.props.onClick as () => Promise<void>)();
+
+            assert.equal(authenticationCount, 1);
+            assert.equal(storage.getItem("printnai_token"), "customer-jwt");
+            assert.equal(requests.length, 2);
+            assert.equal(requests[0].authorization, "Bearer customer-jwt");
+            assert.equal(requests[1].authorization, "Bearer customer-jwt");
+            assert.equal(
+                findElement(
+                    mounted.render(),
+                    (element) => element.type === "form"
+                ),
+                undefined
+            );
+        },
+        (() => {
+            const responses = [
+                new Response(null, { status: 503 }),
+                Response.json({
+                    success: true,
+                    user: { role: "customer" },
+                }),
+            ];
+            let responseIndex = 0;
+            return async () => {
+                const response = responses[responseIndex++];
+                assert.ok(response);
+                return response;
+            };
+        })()
+    );
+});
+
+test("network, server, and malformed session responses preserve the token without showing login", async () => {
+    const temporaryFailures: Array<{
+        name: string;
+        respond: () => Promise<Response>;
+    }> = [
+        {
+            name: "network failure",
+            respond: async () => {
+                throw new TypeError("fetch failed");
+            },
+        },
+        {
+            name: "HTTP 500",
+            respond: async () => new Response(null, { status: 500 }),
+        },
+        {
+            name: "malformed JSON",
+            respond: async () => new Response("not-json", { status: 200 }),
+        },
+    ];
+
+    for (const failure of temporaryFailures) {
+        await withBrowserGlobals(
+            async (_requests, storage) => {
+                storage.setItem("printnai_token", "customer-jwt");
+                const { Login, harness } = await loadLogin("test-client-id");
+                const mounted = mountLogin(Login, harness);
+                await flushPendingSessionCheck();
+
+                const tree = mounted.render();
+                assert.equal(
+                    storage.getItem("printnai_token"),
+                    "customer-jwt",
+                    failure.name
+                );
+                assert.equal(
+                    findElement(tree, (element) => element.type === "form"),
+                    undefined,
+                    failure.name
+                );
+            },
+            failure.respond
+        );
+    }
+});
+
+test("invalid, inactive, and wrong-role sessions are rejected instead of restored", async () => {
+    const invalidResponses = [
+        {
+            name: "invalid or expired token",
+            response: new Response(null, { status: 401 }),
+        },
+        {
+            name: "wrong Customer role",
+            response: Response.json({
+                success: true,
+                user: { role: "shop_owner" },
+            }),
+        },
+        {
+            name: "inactive account",
+            response: new Response(null, { status: 401 }),
+        },
+    ];
+
+    for (const [index, invalidSession] of invalidResponses.entries()) {
+        await withBrowserGlobals(
+            async (_requests, storage) => {
+                storage.setItem("printnai_token", `invalid-customer-jwt-${index}`);
+                let authenticationCount = 0;
+                const { Login, harness } = await loadLogin("test-client-id");
+                const mounted = mountLogin(Login, harness, () => {
+                    authenticationCount += 1;
+                });
+                await flushPendingSessionCheck();
+
+                const tree = mounted.render();
+                assert.equal(
+                    storage.getItem("printnai_token"),
+                    null,
+                    invalidSession.name
+                );
+                assert.ok(
+                    findElement(tree, (element) => element.type === "form"),
+                    invalidSession.name
+                );
+                assert.equal(authenticationCount, 0, invalidSession.name);
+            },
+            async () => invalidSession.response
+        );
+    }
 });

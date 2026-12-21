@@ -1,11 +1,12 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { GoogleLogin, type CredentialResponse } from "@react-oauth/google";
 import {
-    API_BASE_URL,
+    checkSavedSession,
     login,
     loginWithGoogle,
     registerCustomer,
     requireCustomerToken,
+    type SavedSessionStatus,
 } from "./api";
 import { GOOGLE_CLIENT_ID } from "./googleIdentity";
 
@@ -22,6 +23,9 @@ function Login({ onAuthenticated }: LoginProps) {
 
     const [message, setMessage] = useState("");
     const [successMessage, setSuccessMessage] = useState("");
+    const [sessionMessage, setSessionMessage] = useState("");
+    const [sessionUnavailable, setSessionUnavailable] = useState(false);
+    const [retryingSession, setRetryingSession] = useState(false);
     const [loading, setLoading] = useState(false);
     const [googleLoading, setGoogleLoading] = useState(false);
     const [googleSuccessPending, setGoogleSuccessPending] = useState(false);
@@ -33,11 +37,47 @@ function Login({ onAuthenticated }: LoginProps) {
 
     const [checkingSession, setCheckingSession] = useState(true);
 
+    const applySessionStatus = useCallback((
+        sessionStatus: SavedSessionStatus,
+        checkedToken: string
+    ) => {
+        const currentToken = localStorage.getItem("printnai_token");
+        if (currentToken !== checkedToken) {
+            setLoggedIn(false);
+            setSessionMessage(
+                currentToken
+                    ? "Your saved session changed while it was being checked. Retry to verify it."
+                    : ""
+            );
+            setSessionUnavailable(Boolean(currentToken));
+            return;
+        }
+
+        if (sessionStatus === "valid") {
+            setSessionUnavailable(false);
+            setSessionMessage("");
+            setLoggedIn(true);
+            onAuthenticated?.();
+        } else if (sessionStatus === "invalid") {
+            localStorage.removeItem("printnai_token");
+            setSessionUnavailable(false);
+            setSessionMessage("");
+            setLoggedIn(false);
+        } else {
+            setSessionUnavailable(true);
+            setSessionMessage(
+                "We couldn't verify your saved session. It has been preserved in this browser; retry when the service is available."
+            );
+        }
+    }, [onAuthenticated]);
+
     // ============================================================
     // CHECK EXISTING LOGIN SESSION
     // ============================================================
 
     useEffect(() => {
+        let isCurrent = true;
+
         async function checkSession() {
             const token =
                 localStorage.getItem("printnai_token");
@@ -49,44 +89,37 @@ function Login({ onAuthenticated }: LoginProps) {
                 return;
             }
 
-            try {
-                const response = await fetch(
-                    `${API_BASE_URL}/api/auth/me`,
-                    {
-                        method: "GET",
-                        headers: {
-                            Authorization: `Bearer ${token}`,
-                        },
-                    }
-                );
+            const sessionStatus = await checkSavedSession(token);
+            if (!isCurrent) return;
 
-                if (!response.ok) {
-                    throw new Error("Session expired");
-                }
-
-                await response.json();
-
-                setLoggedIn(true);
-                onAuthenticated?.();
-            } catch (error) {
-                console.log(
-                    "No valid session:",
-                    error
-                );
-
-                // Remove invalid token
-                localStorage.removeItem(
-                    "printnai_token"
-                );
-
-                setLoggedIn(false);
-            } finally {
-                setCheckingSession(false);
-            }
+            applySessionStatus(sessionStatus, token);
+            setCheckingSession(false);
         }
 
-        checkSession();
-    }, []);
+        void checkSession();
+
+        return () => {
+            isCurrent = false;
+        };
+    }, [applySessionStatus]);
+
+    async function handleRetrySession() {
+        const token = localStorage.getItem("printnai_token");
+        if (!token) {
+            setLoggedIn(false);
+            setSessionUnavailable(false);
+            setSessionMessage("");
+            return;
+        }
+
+        setRetryingSession(true);
+        try {
+            const sessionStatus = await checkSavedSession(token);
+            applySessionStatus(sessionStatus, token);
+        } finally {
+            setRetryingSession(false);
+        }
+    }
 
     // ============================================================
     // LOGIN
@@ -102,21 +135,14 @@ function Login({ onAuthenticated }: LoginProps) {
             setMessage("");
             setSuccessMessage("");
 
-            const data = await login(
-                email,
-                password
-            );
+            const token = requireCustomerToken(await login(email, password));
 
             // Save JWT
             localStorage.setItem(
                 "printnai_token",
-                data.token
+                token
             );
 
-            console.log(
-                "Logged in user:",
-                data.user
-            );
             setLoggedIn(true);
             onAuthenticated?.();
         } catch (error) {
@@ -225,6 +251,33 @@ function Login({ onAuthenticated }: LoginProps) {
 
     if (checkingSession || loggedIn) {
         return null;
+    }
+
+    if (sessionUnavailable) {
+        return (
+            <div
+                style={{
+                    maxWidth: 420,
+                    margin: "80px auto",
+                    padding: 24,
+                    textAlign: "center",
+                    fontFamily: "Arial, sans-serif",
+                }}
+            >
+                <p role="status">
+                    {retryingSession
+                        ? "Checking your saved session..."
+                        : sessionMessage}
+                </p>
+                <button
+                    type="button"
+                    onClick={handleRetrySession}
+                    disabled={retryingSession}
+                >
+                    {retryingSession ? "Retrying..." : "Retry"}
+                </button>
+            </div>
+        );
     }
 
     if (googleSuccessPending) {
