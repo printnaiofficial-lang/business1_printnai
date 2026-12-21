@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { io } from "socket.io-client";
 import { API_BASE_URL, apiRequest, createCustomerOrder } from "./api";
 import type { Socket } from "socket.io-client";
+import AccountSettings from "./components/AccountSettings";
 import {
     beginSynchronization,
     bindCustomerOrderSocket,
@@ -216,6 +217,7 @@ function Dashboard({ onLogout }: DashboardProps) {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
     const [showHistory, setShowHistory] = useState(false);
+    const [showAccountSettings, setShowAccountSettings] = useState(false);
     const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
     const [respondingOrderId, setRespondingOrderId] =
         useState<string | null>(null);
@@ -1185,12 +1187,38 @@ function Dashboard({ onLogout }: DashboardProps) {
                     <nav aria-label="Main navigation" style={{ display: "flex", alignItems: "center", gap: 18, flexWrap: "wrap" }}>
                         <button type="button" className="btn-secondary" onClick={() => { setShowHistory(false); document.getElementById("orders")?.scrollIntoView({ behavior: "smooth" }); }}>Orders</button>
                         <a href="#how-it-works" style={{ color: "var(--text-secondary)", fontSize: ".9rem", fontWeight: 600, textDecoration: "none" }}>Help</a>
+                        <button
+                            type="button"
+                            className="btn-secondary"
+                            aria-expanded={showAccountSettings}
+                            aria-controls="account-security-panel"
+                            onClick={() => setShowAccountSettings((current) => !current)}
+                        >
+                            Account &amp; Security
+                        </button>
                         <div className={`live-status ${socketConnected ? "connected" : ""}`} title={socketConnected ? "Connected to live updates" : "Connecting to live updates"}>
                             <span className="live-dot" />{socketConnected ? "Live" : "Connecting"}
                         </div>
                         <button type="button" className="btn-secondary" onClick={onLogout}>👤 Logout</button>
                     </nav>
                 </header>
+
+                {showAccountSettings && (
+                    <section
+                        id="account-security-panel"
+                        className="settings-card"
+                        aria-label="Account and security settings"
+                    >
+                        <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => setShowAccountSettings(false)}
+                        >
+                            Close account settings
+                        </button>
+                        <AccountSettings />
+                    </section>
+                )}
 
                 <section id="top" className="hero" style={{ marginTop: 24 }}>
                     <p style={{ margin: "0 0 8px", color: "var(--brand-primary)", fontSize: ".82rem", fontWeight: 800, textTransform: "uppercase", letterSpacing: ".08em" }}>Campus printing, simplified</p>

@@ -461,6 +461,37 @@ test("authentication middleware rejects a missing bearer token", async () => {
     assert.equal(nextCalled, false);
 });
 
+test("authentication middleware rejects an invalid bearer token", async () => {
+    let responseStatus: number | undefined;
+    let responseBody: unknown;
+    let nextCalled = false;
+    const response = {
+        status(status: number) {
+            responseStatus = status;
+            return this;
+        },
+        json(body: unknown) {
+            responseBody = body;
+            return this;
+        },
+    };
+
+    await authenticate(
+        { headers: { authorization: "Bearer not-a-valid-token" } } as never,
+        response as never,
+        () => {
+            nextCalled = true;
+        }
+    );
+
+    assert.equal(responseStatus, 401);
+    assert.deepEqual(responseBody, {
+        success: false,
+        message: "Invalid or expired token",
+    });
+    assert.equal(nextCalled, false);
+});
+
 test("authentication lookup uses a 5000 ms query deadline and preserves valid auth", async () => {
     const deadlines: number[] = [];
     const restoreFindById = stubUserLookup(

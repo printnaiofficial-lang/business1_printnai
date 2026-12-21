@@ -120,6 +120,28 @@ export async function loginWithGoogle(credential: string) {
     });
 }
 
+export async function getCustomerGoogleLinkStatus(): Promise<boolean> {
+    const response = await apiRequest("/auth/me");
+    if (
+        !isRecord(response) ||
+        response.success !== true ||
+        !isRecord(response.user) ||
+        response.user.role !== "customer" ||
+        typeof response.user.googleLinked !== "boolean"
+    ) {
+        throw new Error("Unable to load Google account status.");
+    }
+
+    return response.user.googleLinked;
+}
+
+export async function linkGoogleCustomer(credential: string) {
+    return apiRequest("/auth/google/customer/link", {
+        method: "POST",
+        body: JSON.stringify({ credential }),
+    });
+}
+
 export async function createCustomerOrder(
     order: Record<string, unknown>,
     idempotencyKey: string

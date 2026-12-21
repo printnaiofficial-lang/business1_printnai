@@ -43,6 +43,10 @@ const ownerVerificationFailureLimit = createFailureOnlyRateLimit({
 const googleLoginRateLimit = createRateLimitMiddleware([
     { limit: 10, windowMs: 15 * 60_000, key: requestIpKey },
 ]);
+const googleCustomerLinkRateLimit = createRateLimitMiddleware([
+    { limit: 5, windowMs: 15 * 60_000, key: authenticatedUserAndIpKey },
+    { limit: 10, windowMs: 15 * 60_000, key: requestIpKey },
+]);
 const securityTestModeRequested =
     process.env.SECURITY_TEST_ENABLED !== undefined ||
     process.env.NODE_ENV === "test";
@@ -595,6 +599,9 @@ router.get("/me", authenticate, async (req: AuthRequest, res) => {
                 email: user.email,
                 phone: user.phone,
                 role: user.role,
+                ...(user.role === "customer"
+                    ? { googleLinked: Boolean(user.googleId) }
+                    : {}),
             },
         });
     } catch (error) {
@@ -829,6 +836,162 @@ router.post(
             return res.status(500).json({
                 success: false,
                 message: "Google sign-in failed. Please try again.",
+            });
+        }
+    }
+);
+
+router.post(
+    "/google/customer/link",
+    authenticate,
+    googleCustomerLinkRateLimit,
+    async (req: AuthRequest, res) => {
+        if (!req.user) {
+            return res.status(401).json({
+                success: false,
+                message: "Authentication required.",
+            });
+        }
+
+        if (req.user.role !== "customer") {
+            return res.status(403).json({
+                success: false,
+                message: "Customer access required.",
+            });
+        }
+
+        const body = req.body;
+        if (
+            typeof body !== "object" ||
+            body === null ||
+            Array.isArray(body) ||
+            Object.keys(body).some((key) => key !== "credential")
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Only a Google credential is allowed.",
+            });
+        }
+
+        const credential = (body as Record<string, unknown>).credential;
+        if (
+            typeof credential !== "string" ||
+            credential.length === 0 ||
+            credential.length > 16_384
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "A valid Google credential is required.",
+            });
+        }
+
+        const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim();
+        if (!googleClientId || !googleClient) {
+            return res.status(503).json({
+                success: false,
+                message: "Google account linking is unavailable.",
+            });
+        }
+
+        let payload;
+        try {
+            const ticket = await googleClient.verifyIdToken({
+                idToken: credential,
+                audience: googleClientId,
+            });
+            payload = ticket.getPayload();
+        } catch {
+            return res.status(401).json({
+                success: false,
+                message: "Google account verification failed.",
+            });
+        }
+
+        const email =
+            typeof payload?.email === "string"
+                ? payload.email.trim().toLowerCase()
+                : "";
+        const googleId =
+            typeof payload?.sub === "string" ? payload.sub.trim() : "";
+
+        if (
+            !payload ||
+            payload.email_verified !== true ||
+            !googleId ||
+            googleId.length > 255 ||
+            email.length > 254 ||
+            !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+        ) {
+            return res.status(401).json({
+                success: false,
+                message: "A verified Google account is required.",
+            });
+        }
+
+        try {
+            const user = await User.findById(req.user.userId)
+                .maxTimeMS(AUTH_QUERY_MAX_TIME_MS)
+                .select("email role isActive googleId");
+
+            if (!user || !user.isActive || user.role !== "customer") {
+                return res.status(401).json({
+                    success: false,
+                    message: "Customer account is unavailable.",
+                });
+            }
+
+            const accountEmail = user.email.trim().toLowerCase();
+            if (
+                email !== accountEmail ||
+                (user.googleId && user.googleId !== googleId)
+            ) {
+                return res.status(409).json({
+                    success: false,
+                    message:
+                        "This Google account cannot be linked to this PrintNAI account.",
+                });
+            }
+
+            const linkedUser = await User.findOneAndUpdate(
+                {
+                    _id: user._id,
+                    role: "customer",
+                    isActive: true,
+                    email: accountEmail,
+                    $or: [
+                        { googleId: { $exists: false } },
+                        { googleId },
+                    ],
+                },
+                { $set: { googleId } },
+                { new: true, runValidators: true }
+            ).maxTimeMS(AUTH_QUERY_MAX_TIME_MS);
+
+            if (!linkedUser) {
+                return res.status(409).json({
+                    success: false,
+                    message:
+                        "This Google account cannot be linked to this PrintNAI account.",
+                });
+            }
+
+            return res.status(200).json({
+                success: true,
+                googleLinked: true,
+            });
+        } catch (error) {
+            if (isDuplicateKeyError(error)) {
+                return res.status(409).json({
+                    success: false,
+                    message:
+                        "This Google account cannot be linked to this PrintNAI account.",
+                });
+            }
+
+            console.error("Customer Google account linking failed.");
+            return res.status(500).json({
+                success: false,
+                message: "Google account linking failed. Please try again.",
             });
         }
     }

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, test } from "node:test";
+import type { AddressInfo } from "node:net";
 import type { NextFunction, RequestHandler, Response } from "express";
+import { default as express } from "express";
 import mongoose from "mongoose";
 
 const originalEnvironment = {
@@ -24,7 +26,9 @@ const [
     { OAuth2Client },
     { hashPassword },
     { comparePassword },
+    { createToken },
     { verifyJwt },
+    { authenticate },
 ] = await Promise.all([
     import("./auth.js"),
     import("../models/Shop.js"),
@@ -34,6 +38,8 @@ const [
     import("../auth.js"),
     import("../auth.js"),
     import("../auth.js"),
+    import("../auth.js"),
+    import("../middleware/auth.js"),
 ]);
 
 after(() => {
@@ -1315,5 +1321,741 @@ test("customer login remains compatible with newly registered customer accounts"
         assert.equal(typeof (response.body as { token?: unknown }).token, "string");
     } finally {
         restoreFindOne();
+    }
+});
+
+test("Google customer linking route requires the existing authentication middleware", () => {
+    const stack = (router as unknown as RouterStack).stack;
+    const route = stack.find(
+        (layer) => layer.route?.path === "/google/customer/link"
+    )?.route;
+
+    assert.ok(route);
+    assert.ok(route.stack.some(({ handle }) => handle === authenticate));
+});
+
+test("registered Google customer link route executes JWT authentication before linking", async () => {
+    const originalGoogleClientId = process.env.GOOGLE_CLIENT_ID;
+    process.env.GOOGLE_CLIENT_ID = "customer-google-client-id";
+    const customerId = new mongoose.Types.ObjectId();
+    const inactiveId = new mongoose.Types.ObjectId();
+    const shopOwnerId = new mongoose.Types.ObjectId();
+    const customer: {
+        _id: mongoose.Types.ObjectId;
+        name: string;
+        email: string;
+        passwordHash: string;
+        role: string;
+        isActive: boolean;
+        googleId?: string;
+    } = {
+        _id: customerId,
+        name: "Password Customer",
+        email: "customer@example.com",
+        passwordHash: "unchanged-password-hash",
+        role: "customer",
+        isActive: true,
+    };
+    const users = new Map<string, Record<string, unknown>>([
+        [customerId.toString(), customer],
+        [
+            inactiveId.toString(),
+            {
+                _id: inactiveId,
+                email: "inactive@example.com",
+                role: "customer",
+                isActive: false,
+            },
+        ],
+        [
+            shopOwnerId.toString(),
+            {
+                _id: shopOwnerId,
+                email: "owner@example.com",
+                role: "shop_owner",
+                isActive: true,
+            },
+        ],
+    ]);
+    let lookupCount = 0;
+    let verifyCount = 0;
+    let updateCount = 0;
+    let createCount = 0;
+    const restoreFindById = replaceMethod(User, "findById", (id: unknown) => {
+        lookupCount += 1;
+        return queryResult(users.get(String(id)) ?? null, []);
+    });
+    const restoreVerifyIdToken = replaceMethod(
+        OAuth2Client.prototype,
+        "verifyIdToken",
+        async (options: { audience: string }) => {
+            verifyCount += 1;
+            assert.equal(options.audience, "customer-google-client-id");
+            return {
+                getPayload: () => ({
+                    sub: "route-test-google-subject",
+                    email: "customer@example.com",
+                    email_verified: true,
+                }),
+            };
+        }
+    );
+    const restoreFindOneAndUpdate = replaceMethod(
+        User,
+        "findOneAndUpdate",
+        (
+            filter: Record<string, unknown>,
+            update: Record<string, unknown>
+        ) => {
+            updateCount += 1;
+            assert.equal(filter._id, customerId);
+            assert.deepEqual(update, {
+                $set: { googleId: "route-test-google-subject" },
+            });
+            Object.assign(customer, update.$set);
+            return queryResult(customer, []);
+        }
+    );
+    const restoreCreate = replaceMethod(User, "create", async () => {
+        createCount += 1;
+        assert.fail("Linking must not create another Customer");
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use("/api/auth", router);
+    const server = app.listen(0, "127.0.0.1");
+
+    try {
+        await new Promise<void>((resolve, reject) => {
+            server.once("error", reject);
+            server.once("listening", resolve);
+        });
+        const address = server.address();
+        assert.ok(address && typeof address !== "string");
+        const origin = `http://127.0.0.1:${(address as AddressInfo).port}`;
+        const postLink = (token?: string) =>
+            fetch(`${origin}/api/auth/google/customer/link`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                },
+                body: JSON.stringify({
+                    credential: "synthetic-google-id-token",
+                }),
+            });
+
+        const missingJwt = await postLink();
+        const invalidJwt = await postLink("not-a-valid-jwt");
+        const inactiveJwt = await postLink(
+            createToken(inactiveId.toString(), "customer")
+        );
+        const shopOwnerJwt = await postLink(
+            createToken(shopOwnerId.toString(), "shop_owner")
+        );
+        const customerJwt = await postLink(
+            createToken(customerId.toString(), "customer")
+        );
+
+        assert.equal(missingJwt.status, 401);
+        assert.equal(invalidJwt.status, 401);
+        assert.equal(inactiveJwt.status, 401);
+        assert.equal(shopOwnerJwt.status, 403);
+        assert.equal(customerJwt.status, 200);
+        assert.equal(lookupCount, 4);
+        assert.equal(verifyCount, 1);
+        assert.equal(updateCount, 1);
+        assert.equal(createCount, 0);
+        assert.equal(customer.googleId, "route-test-google-subject");
+        assert.equal(customer.passwordHash, "unchanged-password-hash");
+    } finally {
+        await new Promise<void>((resolve) => {
+            server.close(() => resolve());
+        });
+        restoreCreate();
+        restoreFindOneAndUpdate();
+        restoreVerifyIdToken();
+        restoreFindById();
+        if (originalGoogleClientId === undefined) {
+            delete process.env.GOOGLE_CLIENT_ID;
+        } else {
+            process.env.GOOGLE_CLIENT_ID = originalGoogleClientId;
+        }
+    }
+});
+
+test("Google customer linking attaches the verified identity to the authenticated user only", async () => {
+    const originalGoogleClientId = process.env.GOOGLE_CLIENT_ID;
+    process.env.GOOGLE_CLIENT_ID = "customer-google-client-id";
+    const userId = new mongoose.Types.ObjectId();
+    const storedUser: {
+        _id: mongoose.Types.ObjectId;
+        name: string;
+        email: string;
+        passwordHash: string;
+        role: string;
+        isActive: boolean;
+        googleId?: string;
+    } = {
+        _id: userId,
+        name: "Password Customer",
+        email: "customer@example.com",
+        passwordHash: "unchanged-password-hash",
+        role: "customer",
+        isActive: true,
+    };
+    const userBeforeLink = { ...storedUser };
+    const deadlines: number[] = [];
+    let updateFilter: Record<string, unknown> | undefined;
+    let updateDocument: Record<string, unknown> | undefined;
+    let createCount = 0;
+    const restoreVerifyIdToken = replaceMethod(
+        OAuth2Client.prototype,
+        "verifyIdToken",
+        async (options: { audience: string }) => {
+            assert.equal(options.audience, "customer-google-client-id");
+            return {
+                getPayload: () => ({
+                    sub: "verified-google-subject",
+                    email: " CUSTOMER@example.com ",
+                    email_verified: true,
+                }),
+            };
+        }
+    );
+    const restoreFindById = replaceMethod(User, "findById", (id: unknown) => {
+        assert.equal(String(id), userId.toString());
+        return queryResult(storedUser, deadlines);
+    });
+    const restoreFindOneAndUpdate = replaceMethod(
+        User,
+        "findOneAndUpdate",
+        (
+            filter: Record<string, unknown>,
+            update: Record<string, unknown>
+        ) => {
+            updateFilter = filter;
+            updateDocument = update;
+            Object.assign(storedUser, update.$set);
+            return queryResult(storedUser, deadlines);
+        }
+    );
+    const restoreCreate = replaceMethod(User, "create", async () => {
+        createCount += 1;
+        assert.fail("Account linking must not create another user");
+    });
+
+    try {
+        const response = await callRouteHandler("/google/customer/link", {
+            body: { credential: "signed-google-id-token" },
+            user: { userId: userId.toString(), role: "customer" },
+        });
+
+        assert.equal(response.statusCode, 200);
+        assert.deepEqual(response.body, {
+            success: true,
+            googleLinked: true,
+        });
+        assert.equal(updateFilter?._id, userId);
+        assert.equal(updateFilter?.email, "customer@example.com");
+        assert.deepEqual(updateFilter?.$or, [
+            { googleId: { $exists: false } },
+            { googleId: "verified-google-subject" },
+        ]);
+        assert.deepEqual(updateDocument, {
+            $set: { googleId: "verified-google-subject" },
+        });
+        assert.deepEqual(deadlines, [5000, 5000]);
+        assert.equal(storedUser.googleId, "verified-google-subject");
+        assert.equal(storedUser.passwordHash, userBeforeLink.passwordHash);
+        assert.equal(storedUser.email, userBeforeLink.email);
+        assert.equal(storedUser.name, userBeforeLink.name);
+        assert.equal(storedUser.role, userBeforeLink.role);
+        assert.equal(storedUser.isActive, userBeforeLink.isActive);
+        assert.equal(createCount, 0);
+    } finally {
+        restoreCreate();
+        restoreFindOneAndUpdate();
+        restoreFindById();
+        restoreVerifyIdToken();
+        if (originalGoogleClientId === undefined) {
+            delete process.env.GOOGLE_CLIENT_ID;
+        } else {
+            process.env.GOOGLE_CLIENT_ID = originalGoogleClientId;
+        }
+    }
+});
+
+test("Google customer linking reports an existing matching link as successful", async () => {
+    const originalGoogleClientId = process.env.GOOGLE_CLIENT_ID;
+    process.env.GOOGLE_CLIENT_ID = "customer-google-client-id";
+    const userId = new mongoose.Types.ObjectId();
+    const existingUser = {
+        _id: userId,
+        email: "customer@example.com",
+        role: "customer",
+        isActive: true,
+        googleId: "same-google-subject",
+    };
+    const restoreVerifyIdToken = replaceMethod(
+        OAuth2Client.prototype,
+        "verifyIdToken",
+        async () => ({
+            getPayload: () => ({
+                sub: "same-google-subject",
+                email: "customer@example.com",
+                email_verified: true,
+            }),
+        })
+    );
+    const restoreFindById = replaceMethod(User, "findById", () =>
+        queryResult(existingUser, [])
+    );
+    const restoreFindOneAndUpdate = replaceMethod(
+        User,
+        "findOneAndUpdate",
+        (
+            filter: Record<string, unknown>,
+            update: Record<string, unknown>
+        ) => {
+            assert.deepEqual(filter.$or, [
+                { googleId: { $exists: false } },
+                { googleId: "same-google-subject" },
+            ]);
+            assert.deepEqual(update, {
+                $set: { googleId: "same-google-subject" },
+            });
+            return queryResult(existingUser, []);
+        }
+    );
+
+    try {
+        const response = await callRouteHandler("/google/customer/link", {
+            body: { credential: "signed-google-id-token" },
+            user: { userId: userId.toString(), role: "customer" },
+        });
+
+        assert.equal(response.statusCode, 200);
+        assert.deepEqual(response.body, {
+            success: true,
+            googleLinked: true,
+        });
+    } finally {
+        restoreFindOneAndUpdate();
+        restoreFindById();
+        restoreVerifyIdToken();
+        if (originalGoogleClientId === undefined) {
+            delete process.env.GOOGLE_CLIENT_ID;
+        } else {
+            process.env.GOOGLE_CLIENT_ID = originalGoogleClientId;
+        }
+    }
+});
+
+test("Google customer linking rejects inactive and non-customer accounts", async () => {
+    const userId = new mongoose.Types.ObjectId();
+    const inactiveUser = {
+        _id: userId,
+        email: "customer@example.com",
+        role: "customer",
+        isActive: false,
+    };
+    const restoreFindById = replaceMethod(User, "findById", () =>
+        queryResult(inactiveUser, [])
+    );
+    let updateCount = 0;
+    const restoreFindOneAndUpdate = replaceMethod(
+        User,
+        "findOneAndUpdate",
+        async () => {
+            updateCount += 1;
+            return null;
+        }
+    );
+    const originalGoogleClientId = process.env.GOOGLE_CLIENT_ID;
+    process.env.GOOGLE_CLIENT_ID = "customer-google-client-id";
+    const restoreVerifyIdToken = replaceMethod(
+        OAuth2Client.prototype,
+        "verifyIdToken",
+        async () => ({
+            getPayload: () => ({
+                sub: "verified-google-subject",
+                email: "customer@example.com",
+                email_verified: true,
+            }),
+        })
+    );
+
+    try {
+        const inactiveResponse = await callRouteHandler(
+            "/google/customer/link",
+            {
+                body: { credential: "signed-google-id-token" },
+                user: { userId: userId.toString(), role: "customer" },
+            }
+        );
+        const nonCustomerResponse = await callRouteHandler(
+            "/google/customer/link",
+            {
+                body: { credential: "signed-google-id-token" },
+                user: { userId: userId.toString(), role: "shop_owner" },
+            }
+        );
+
+        assert.equal(inactiveResponse.statusCode, 401);
+        assert.equal(nonCustomerResponse.statusCode, 403);
+        assert.equal(updateCount, 0);
+    } finally {
+        restoreVerifyIdToken();
+        restoreFindOneAndUpdate();
+        restoreFindById();
+        if (originalGoogleClientId === undefined) {
+            delete process.env.GOOGLE_CLIENT_ID;
+        } else {
+            process.env.GOOGLE_CLIENT_ID = originalGoogleClientId;
+        }
+    }
+});
+
+test("Google customer linking rejects invalid, unverified, and mismatched Google identities", async () => {
+    const originalGoogleClientId = process.env.GOOGLE_CLIENT_ID;
+    process.env.GOOGLE_CLIENT_ID = "customer-google-client-id";
+    const userId = new mongoose.Types.ObjectId();
+    const existingUser = {
+        _id: userId,
+        email: "customer@example.com",
+        role: "customer",
+        isActive: true,
+    };
+    let userLookupCount = 0;
+    let updateCount = 0;
+    const restoreFindById = replaceMethod(User, "findById", () => {
+        userLookupCount += 1;
+        return queryResult(existingUser, []);
+    });
+    const restoreFindOneAndUpdate = replaceMethod(
+        User,
+        "findOneAndUpdate",
+        async () => {
+            updateCount += 1;
+            return existingUser;
+        }
+    );
+    let verificationMode: "invalid" | "unverified" | "mismatch" = "invalid";
+    const restoreVerifyIdToken = replaceMethod(
+        OAuth2Client.prototype,
+        "verifyIdToken",
+        async () => {
+            if (verificationMode === "invalid") {
+                throw new Error("invalid token");
+            }
+            return {
+                getPayload: () => ({
+                    sub: "verified-google-subject",
+                    email:
+                        verificationMode === "mismatch"
+                            ? "different@example.com"
+                            : "customer@example.com",
+                    email_verified: verificationMode !== "unverified",
+                }),
+            };
+        }
+    );
+
+    try {
+        const invalidResponse = await callRouteHandler(
+            "/google/customer/link",
+            {
+                body: { credential: "invalid-google-id-token" },
+                user: { userId: userId.toString(), role: "customer" },
+            }
+        );
+        verificationMode = "unverified";
+        const unverifiedResponse = await callRouteHandler(
+            "/google/customer/link",
+            {
+                body: { credential: "unverified-google-id-token" },
+                user: { userId: userId.toString(), role: "customer" },
+            }
+        );
+        verificationMode = "mismatch";
+        const mismatchedResponse = await callRouteHandler(
+            "/google/customer/link",
+            {
+                body: { credential: "mismatched-google-id-token" },
+                user: { userId: userId.toString(), role: "customer" },
+            }
+        );
+
+        assert.equal(invalidResponse.statusCode, 401);
+        assert.equal(unverifiedResponse.statusCode, 401);
+        assert.equal(mismatchedResponse.statusCode, 409);
+        assert.equal(userLookupCount, 1);
+        assert.equal(updateCount, 0);
+    } finally {
+        restoreVerifyIdToken();
+        restoreFindOneAndUpdate();
+        restoreFindById();
+        if (originalGoogleClientId === undefined) {
+            delete process.env.GOOGLE_CLIENT_ID;
+        } else {
+            process.env.GOOGLE_CLIENT_ID = originalGoogleClientId;
+        }
+    }
+});
+
+test("Google customer linking cannot replace another Google identity", async () => {
+    const originalGoogleClientId = process.env.GOOGLE_CLIENT_ID;
+    process.env.GOOGLE_CLIENT_ID = "customer-google-client-id";
+    const userId = new mongoose.Types.ObjectId();
+    const existingUser = {
+        _id: userId,
+        email: "customer@example.com",
+        role: "customer",
+        isActive: true,
+        googleId: "original-google-subject",
+    };
+    let updateCount = 0;
+    const restoreVerifyIdToken = replaceMethod(
+        OAuth2Client.prototype,
+        "verifyIdToken",
+        async () => ({
+            getPayload: () => ({
+                sub: "different-google-subject",
+                email: "customer@example.com",
+                email_verified: true,
+            }),
+        })
+    );
+    const restoreFindById = replaceMethod(User, "findById", () =>
+        queryResult(existingUser, [])
+    );
+    const restoreFindOneAndUpdate = replaceMethod(
+        User,
+        "findOneAndUpdate",
+        async () => {
+            updateCount += 1;
+            return null;
+        }
+    );
+
+    try {
+        const response = await callRouteHandler("/google/customer/link", {
+            body: { credential: "signed-google-id-token" },
+            user: { userId: userId.toString(), role: "customer" },
+        });
+
+        assert.equal(response.statusCode, 409);
+        assert.equal(updateCount, 0);
+        assert.equal(existingUser.googleId, "original-google-subject");
+        assert.doesNotMatch(
+            JSON.stringify(response.body),
+            /different-google-subject|customer@example\.com/
+        );
+    } finally {
+        restoreFindOneAndUpdate();
+        restoreFindById();
+        restoreVerifyIdToken();
+        if (originalGoogleClientId === undefined) {
+            delete process.env.GOOGLE_CLIENT_ID;
+        } else {
+            process.env.GOOGLE_CLIENT_ID = originalGoogleClientId;
+        }
+    }
+});
+
+test("Google customer linking maps a duplicate-subject key collision to a generic conflict", async () => {
+    const originalGoogleClientId = process.env.GOOGLE_CLIENT_ID;
+    process.env.GOOGLE_CLIENT_ID = "customer-google-client-id";
+    const userId = new mongoose.Types.ObjectId();
+    const existingUser = {
+        _id: userId,
+        email: "customer@example.com",
+        passwordHash: "unchanged-password-hash",
+        role: "customer",
+        isActive: true,
+    };
+    const restoreVerifyIdToken = replaceMethod(
+        OAuth2Client.prototype,
+        "verifyIdToken",
+        async () => ({
+            getPayload: () => ({
+                sub: "google-subject-linked-elsewhere",
+                email: "customer@example.com",
+                email_verified: true,
+            }),
+        })
+    );
+    const restoreFindById = replaceMethod(User, "findById", () =>
+        queryResult(existingUser, [])
+    );
+    const restoreFindOneAndUpdate = replaceMethod(
+        User,
+        "findOneAndUpdate",
+        () =>
+            queryFailure(
+                Object.assign(new Error("duplicate key"), {
+                    code: 11000,
+                    keyPattern: { googleId: 1 },
+                }),
+                []
+            )
+    );
+    const restoreCreate = replaceMethod(User, "create", async () => {
+        assert.fail("Account linking must not create another user");
+    });
+
+    try {
+        const response = await callRouteHandler("/google/customer/link", {
+            body: { credential: "signed-google-id-token" },
+            user: { userId: userId.toString(), role: "customer" },
+        });
+
+        assert.equal(response.statusCode, 409);
+        assert.doesNotMatch(
+            JSON.stringify(response.body),
+            /google-subject-linked-elsewhere|customer@example\.com/
+        );
+        assert.equal(existingUser.passwordHash, "unchanged-password-hash");
+    } finally {
+        restoreCreate();
+        restoreFindOneAndUpdate();
+        restoreFindById();
+        restoreVerifyIdToken();
+        if (originalGoogleClientId === undefined) {
+            delete process.env.GOOGLE_CLIENT_ID;
+        } else {
+            process.env.GOOGLE_CLIENT_ID = originalGoogleClientId;
+        }
+    }
+});
+
+test("concurrent Google customer links cannot overwrite the first linked identity", async () => {
+    const originalGoogleClientId = process.env.GOOGLE_CLIENT_ID;
+    process.env.GOOGLE_CLIENT_ID = "customer-google-client-id";
+    const userId = new mongoose.Types.ObjectId();
+    const storedUser = {
+        _id: userId,
+        name: "Password Customer",
+        email: "customer@example.com",
+        passwordHash: "unchanged-password-hash",
+        role: "customer",
+        isActive: true,
+    };
+    let linkedGoogleId: string | undefined;
+    let createCount = 0;
+    const restoreVerifyIdToken = replaceMethod(
+        OAuth2Client.prototype,
+        "verifyIdToken",
+        async ({ idToken }: { idToken: string }) => ({
+            getPayload: () => ({
+                sub:
+                    idToken === "first-google-token"
+                        ? "first-google-subject"
+                        : "second-google-subject",
+                email: "customer@example.com",
+                email_verified: true,
+            }),
+        })
+    );
+    const restoreFindById = replaceMethod(User, "findById", () =>
+        queryResult({ ...storedUser }, [])
+    );
+    const restoreFindOneAndUpdate = replaceMethod(
+        User,
+        "findOneAndUpdate",
+        (
+            filter: Record<string, unknown>,
+            update: Record<string, unknown>
+        ) => {
+            const proposedId = (
+                filter.$or as Array<Record<string, unknown>>
+            )[1].googleId as string;
+            assert.deepEqual(update, { $set: { googleId: proposedId } });
+
+            if (linkedGoogleId && linkedGoogleId !== proposedId) {
+                return queryResult(null, []);
+            }
+
+            linkedGoogleId = proposedId;
+            return queryResult(
+                { ...storedUser, googleId: linkedGoogleId },
+                []
+            );
+        }
+    );
+    const restoreCreate = replaceMethod(User, "create", async () => {
+        createCount += 1;
+        assert.fail("Account linking must not create another user");
+    });
+
+    try {
+        const [firstResponse, secondResponse] = await Promise.all([
+            callRouteHandler("/google/customer/link", {
+                body: { credential: "first-google-token" },
+                user: { userId: userId.toString(), role: "customer" },
+            }),
+            callRouteHandler("/google/customer/link", {
+                body: { credential: "second-google-token" },
+                user: { userId: userId.toString(), role: "customer" },
+            }),
+        ]);
+
+        assert.deepEqual(
+            [firstResponse.statusCode, secondResponse.statusCode].sort(),
+            [200, 409]
+        );
+        assert.ok(
+            linkedGoogleId === "first-google-subject" ||
+            linkedGoogleId === "second-google-subject"
+        );
+        assert.equal(storedUser.passwordHash, "unchanged-password-hash");
+        assert.equal(storedUser.email, "customer@example.com");
+        assert.equal(storedUser.role, "customer");
+        assert.equal(createCount, 0);
+    } finally {
+        restoreCreate();
+        restoreFindOneAndUpdate();
+        restoreFindById();
+        restoreVerifyIdToken();
+        if (originalGoogleClientId === undefined) {
+            delete process.env.GOOGLE_CLIENT_ID;
+        } else {
+            process.env.GOOGLE_CLIENT_ID = originalGoogleClientId;
+        }
+    }
+});
+
+test("current-user response exposes Customer link status without the Google subject", async () => {
+    const userId = new mongoose.Types.ObjectId();
+    const existingUser = {
+        _id: userId,
+        name: "Linked Customer",
+        email: "customer@example.com",
+        role: "customer",
+        isActive: true,
+        googleId: "private-google-subject",
+    };
+    const restoreFindById = replaceMethod(User, "findById", () =>
+        queryResult(existingUser, [])
+    );
+
+    try {
+        const response = await callRouteHandler("/me", {
+            user: { userId: userId.toString(), role: "customer" },
+        });
+
+        assert.equal(response.statusCode, 200);
+        assert.equal(
+            (response.body as { user: { googleLinked: boolean } }).user.googleLinked,
+            true
+        );
+        assert.doesNotMatch(
+            JSON.stringify(response.body),
+            /private-google-subject/
+        );
+    } finally {
+        restoreFindById();
     }
 });
