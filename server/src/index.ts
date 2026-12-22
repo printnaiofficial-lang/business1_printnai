@@ -83,7 +83,29 @@ async function start(): Promise<void> {
     await import("./app.js");
 }
 
-void start().catch(() => {
-    console.error("Failed to initialize PrintNAI server.");
+void start().catch((error: unknown) => {
+    if (error instanceof Error) {
+        const safeMessage = error.message
+            .replace(
+                /mongodb(?:\+srv)?:\/\/[^\s"'`]+/gi,
+                "[REDACTED_MONGODB_URI]"
+            )
+            .replace(
+                /\b(Bearer\s+)[A-Za-z0-9._~-]+/gi,
+                "$1[REDACTED]"
+            )
+            .replace(
+                /\b(password|secret|token|api[_-]?key)\s*[:=]\s*[^,\s;]+/gi,
+                "$1=[REDACTED]"
+            );
+
+        console.error("PrintNAI startup failed:", {
+            errorName: error.name,
+            message: safeMessage,
+        });
+    } else {
+        console.error("PrintNAI startup failed with a non-Error value.");
+    }
+
     process.exit(1);
 });
