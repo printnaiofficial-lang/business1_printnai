@@ -142,6 +142,67 @@ export async function linkGoogleCustomer(credential: string) {
     });
 }
 
+async function publicAuthRequest(endpoint: string, body: unknown) {
+    const response = await fetch(`${API_ROOT_URL}${endpoint}`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+    });
+
+    let data: unknown;
+    try {
+        data = await response.json();
+    } catch {
+        throw new Error("PrintNAI returned an invalid response.");
+    }
+
+    if (!response.ok) {
+        const message =
+            isRecord(data) && typeof data.message === "string"
+                ? data.message
+                : "Password reset request failed.";
+        throw new Error(message);
+    }
+
+    return data;
+}
+
+export async function requestPasswordReset(email: string) {
+    return publicAuthRequest("/auth/forgot-password", { email });
+}
+
+export async function verifyPasswordResetCode(
+    email: string,
+    code: string
+): Promise<string> {
+    const response = await publicAuthRequest("/auth/verify-reset-code", {
+        email,
+        code,
+    });
+    if (
+        !isRecord(response) ||
+        response.success !== true ||
+        typeof response.resetToken !== "string" ||
+        !/^[A-Za-z0-9_-]{43}$/.test(response.resetToken)
+    ) {
+        throw new Error("PrintNAI returned an invalid reset authorization.");
+    }
+
+    return response.resetToken;
+}
+
+export async function resetCustomerPassword(
+    resetToken: string,
+    password: string
+) {
+    return publicAuthRequest("/auth/reset-password", {
+        resetToken,
+        password,
+    });
+}
+
 export async function createCustomerOrder(
     order: Record<string, unknown>,
     idempotencyKey: string

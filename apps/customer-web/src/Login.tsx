@@ -9,6 +9,7 @@ import {
     type SavedSessionStatus,
 } from "./api";
 import { GOOGLE_CLIENT_ID } from "./googleIdentity";
+import PasswordReset from "./components/PasswordReset";
 
 type LoginProps = {
     onAuthenticated?: () => void;
@@ -29,6 +30,7 @@ function Login({ onAuthenticated }: LoginProps) {
     const [loading, setLoading] = useState(false);
     const [googleLoading, setGoogleLoading] = useState(false);
     const [googleSuccessPending, setGoogleSuccessPending] = useState(false);
+    const [showPasswordReset, setShowPasswordReset] = useState(false);
     const isBusy = loading || googleLoading;
 
     // Important:
@@ -280,6 +282,14 @@ function Login({ onAuthenticated }: LoginProps) {
         );
     }
 
+    if (showPasswordReset) {
+        return (
+            <PasswordReset
+                onBackToLogin={() => setShowPasswordReset(false)}
+            />
+        );
+    }
+
     if (googleSuccessPending) {
         return (
             <div
@@ -449,6 +459,29 @@ function Login({ onAuthenticated }: LoginProps) {
                             : (isRegistering ? "Create account" : "Login")}
                 </button>
             </form>
+
+            {!isRegistering && (
+                <p style={{ marginTop: 12, textAlign: "right" }}>
+                    <button
+                        type="button"
+                        onClick={() => {
+                            setMessage("");
+                            setSuccessMessage("");
+                            setShowPasswordReset(true);
+                        }}
+                        disabled={isBusy}
+                        style={{
+                            border: 0,
+                            padding: 0,
+                            background: "transparent",
+                            color: "#0F766E",
+                            cursor: isBusy ? "not-allowed" : "pointer",
+                        }}
+                    >
+                        Forgot Password?
+                    </button>
+                </p>
+            )}
 
             <div
                 aria-hidden="true"

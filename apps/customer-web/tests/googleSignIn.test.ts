@@ -710,3 +710,276 @@ test("invalid, inactive, and wrong-role sessions are rejected instead of restore
         );
     }
 });
+
+test("Customer can request, verify, and complete password reset without sending a stored JWT", async () => {
+    await withBrowserGlobals(
+        async (requests, storage) => {
+            const { Login, harness } = await loadLogin("test-client-id");
+            const mounted = mountLogin(Login, harness);
+            const forgotButton = findElement(
+                mounted.render(),
+                (element) =>
+                    element.type === "button" &&
+                    getText(element) === "Forgot Password?"
+            );
+            assert.ok(forgotButton);
+            (forgotButton.props.onClick as () => void)();
+
+            const emailInput = findElement(
+                mounted.render(),
+                (element) => element.props["aria-label"] === "Email"
+            );
+            assert.ok(emailInput);
+            (
+                emailInput.props.onChange as (
+                    event: { target: { value: string } }
+                ) => void
+            )({ target: { value: " Customer@example.test " } });
+
+            const requestForm = findElement(
+                mounted.render(),
+                (element) => element.type === "form"
+            );
+            assert.ok(requestForm);
+            await (
+                requestForm.props.onSubmit as (
+                    event: { preventDefault(): void }
+                ) => Promise<void>
+            )({ preventDefault: () => undefined });
+
+            let tree = mounted.render();
+            assert.match(getText(tree), /cannot confirm delivery/i);
+            assert.match(getText(tree), /Resend code in 60s/);
+            const codeInput = findElement(
+                tree,
+                (element) =>
+                    element.props["aria-label"] ===
+                    "Six-digit verification code"
+            );
+            assert.ok(codeInput);
+            (
+                codeInput.props.onChange as (
+                    event: { target: { value: string } }
+                ) => void
+            )({ target: { value: "12a4567" } });
+
+            const verifyForm = findElement(
+                mounted.render(),
+                (element) => element.type === "form"
+            );
+            assert.ok(verifyForm);
+            await (
+                verifyForm.props.onSubmit as (
+                    event: { preventDefault(): void }
+                ) => Promise<void>
+            )({ preventDefault: () => undefined });
+
+            tree = mounted.render();
+            const newPassword = findElement(
+                tree,
+                (element) => element.props["aria-label"] === "New password"
+            );
+            const confirmPassword = findElement(
+                tree,
+                (element) =>
+                    element.props["aria-label"] === "Confirm new password"
+            );
+            assert.ok(newPassword);
+            assert.ok(confirmPassword);
+            assert.equal(newPassword.props.type, "password");
+            const showPassword = findElement(
+                tree,
+                (element) => element.props["aria-label"] === "Show new password"
+            );
+            assert.ok(showPassword);
+            (showPassword.props.onClick as () => void)();
+            tree = mounted.render();
+            assert.equal(
+                findElement(
+                    tree,
+                    (element) => element.props["aria-label"] === "New password"
+                )?.props.type,
+                "text"
+            );
+
+            const updatedPassword = findElement(
+                tree,
+                (element) => element.props["aria-label"] === "New password"
+            );
+            const updatedConfirmation = findElement(
+                tree,
+                (element) =>
+                    element.props["aria-label"] === "Confirm new password"
+            );
+            assert.ok(updatedPassword);
+            assert.ok(updatedConfirmation);
+            (
+                updatedPassword.props.onChange as (
+                    event: { target: { value: string } }
+                ) => void
+            )({ target: { value: "new-customer-password" } });
+            (
+                updatedConfirmation.props.onChange as (
+                    event: { target: { value: string } }
+                ) => void
+            )({ target: { value: "new-customer-password" } });
+
+            const resetForm = findElement(
+                mounted.render(),
+                (element) => element.type === "form"
+            );
+            assert.ok(resetForm);
+            await (
+                resetForm.props.onSubmit as (
+                    event: { preventDefault(): void }
+                ) => Promise<void>
+            )({ preventDefault: () => undefined });
+
+            tree = mounted.render();
+            assert.match(getText(tree), /Your password has been updated/);
+            assert.equal(requests.length, 3);
+            assert.deepEqual(
+                requests.map((request) => new URL(request.url).pathname),
+                [
+                    "/api/auth/forgot-password",
+                    "/api/auth/verify-reset-code",
+                    "/api/auth/reset-password",
+                ]
+            );
+            assert.ok(requests.every((request) => request.authorization === null));
+            assert.deepEqual(JSON.parse(String(requests[0].body)), {
+                email: "customer@example.test",
+            });
+            assert.deepEqual(JSON.parse(String(requests[1].body)), {
+                email: "customer@example.test",
+                code: "124567",
+            });
+            assert.deepEqual(JSON.parse(String(requests[2].body)), {
+                resetToken: "R".repeat(43),
+                password: "new-customer-password",
+            });
+            assert.equal(storage.getItem("printnai_token"), null);
+
+            const backButton = findElement(
+                tree,
+                (element) =>
+                    element.type === "button" &&
+                    getText(element) === "Back to login"
+            );
+            assert.ok(backButton);
+            (backButton.props.onClick as () => void)();
+            assert.match(getText(mounted.render()), /Welcome to PrintNAI/);
+        },
+        (() => {
+            const responses = [
+                Response.json(
+                    { success: true, message: "If eligible, a code may be delivered." },
+                    { status: 202 }
+                ),
+                Response.json({
+                    success: true,
+                    resetToken: "R".repeat(43),
+                }),
+                Response.json({
+                    success: true,
+                    message: "Your password has been reset.",
+                }),
+            ];
+            let responseIndex = 0;
+            return async () => {
+                const response = responses[responseIndex++];
+                assert.ok(response);
+                return response;
+            };
+        })()
+    );
+});
+
+test("incorrect or expired reset codes display a safe retry message", async () => {
+    await withBrowserGlobals(
+        async (requests) => {
+            const { Login, harness } = await loadLogin("test-client-id");
+            const mounted = mountLogin(Login, harness);
+            const forgot = findElement(
+                mounted.render(),
+                (element) =>
+                    element.type === "button" &&
+                    getText(element) === "Forgot Password?"
+            );
+            assert.ok(forgot);
+            (forgot.props.onClick as () => void)();
+
+            const email = findElement(
+                mounted.render(),
+                (element) => element.props["aria-label"] === "Email"
+            );
+            assert.ok(email);
+            (
+                email.props.onChange as (
+                    event: { target: { value: string } }
+                ) => void
+            )({ target: { value: "customer@example.test" } });
+            const emailForm = findElement(
+                mounted.render(),
+                (element) => element.type === "form"
+            );
+            assert.ok(emailForm);
+            await (
+                emailForm.props.onSubmit as (
+                    event: { preventDefault(): void }
+                ) => Promise<void>
+            )({ preventDefault: () => undefined });
+
+            const code = findElement(
+                mounted.render(),
+                (element) =>
+                    element.props["aria-label"] ===
+                    "Six-digit verification code"
+            );
+            assert.ok(code);
+            (
+                code.props.onChange as (
+                    event: { target: { value: string } }
+                ) => void
+            )({ target: { value: "123456" } });
+            const codeForm = findElement(
+                mounted.render(),
+                (element) => element.type === "form"
+            );
+            assert.ok(codeForm);
+            await (
+                codeForm.props.onSubmit as (
+                    event: { preventDefault(): void }
+                ) => Promise<void>
+            )({ preventDefault: () => undefined });
+
+            const alert = findElement(
+                mounted.render(),
+                (element) => element.props.role === "alert"
+            );
+            assert.ok(alert);
+            assert.match(getText(alert), /invalid or expired/i);
+            assert.equal(requests.length, 2);
+            assert.ok(requests.every((request) => request.authorization === null));
+        },
+        (() => {
+            let responseIndex = 0;
+            return async () => {
+                responseIndex += 1;
+                if (responseIndex === 1) {
+                    return Response.json(
+                        { success: true, message: "If eligible, a code may be delivered." },
+                        { status: 202 }
+                    );
+                }
+                return Response.json(
+                    {
+                        success: false,
+                        message: "The reset code is invalid or expired.",
+                    },
+                    { status: 400 }
+                );
+            };
+        })()
+    );
+});
