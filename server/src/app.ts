@@ -293,8 +293,49 @@ async function startServer() {
         } else {
             httpServer.listen(PORT, onListening);
         }
-    } catch {
-        console.error("Failed to start PrintNAI server.");
+    } catch (error: unknown) {
+        const sanitizeStartupDiagnostic = (value: string): string =>
+            value
+                .replace(
+                    /(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql):\/\/[^\s"'<>]+/gi,
+                    "[REDACTED_CONNECTION_STRING]"
+                )
+                .replace(
+                    /\b(authorization\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+                    "$1[REDACTED]"
+                )
+                .replace(
+                    /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi,
+                    "$1 [REDACTED]"
+                )
+                .replace(
+                    /((?:password|passwd|pwd|credential|client[_ -]?secret|jwt[_ -]?secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|token|secret|authorization|key[_ -]?secret)\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&]+)/gi,
+                    "$1[REDACTED]"
+                )
+                .replace(
+                    /\b(?:re|rzp_live|rzp_test|sk_live|sk_test|pk_live|pk_test|rk_live|rk_test)_[A-Za-z0-9_-]{6,}\b/gi,
+                    "[REDACTED_PROVIDER_KEY]"
+                )
+                .replace(
+                    /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
+                    "[REDACTED_JWT]"
+                )
+                .slice(0, 2000);
+        const errorName =
+            error instanceof Error && error.name.trim()
+                ? sanitizeStartupDiagnostic(error.name)
+                : "UnknownError";
+        const message =
+            error instanceof Error
+                ? error.message
+                : typeof error === "string"
+                  ? error
+                  : "Unknown startup error.";
+
+        console.error("Failed to start PrintNAI server.", {
+            errorName,
+            message: sanitizeStartupDiagnostic(message),
+        });
         process.exit(1);
     }
 }
