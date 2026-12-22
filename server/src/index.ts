@@ -83,7 +83,35 @@ async function start(): Promise<void> {
     await import("./app.js");
 }
 
-void start().catch(() => {
-    console.error("Failed to initialize PrintNAI server.");
+void start().catch((error: unknown) => {
+    const sanitize = (value: string): string =>
+        value
+            .replace(
+                /(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql):\/\/[^\s"'<>]+/gi,
+                "[REDACTED_CONNECTION_STRING]"
+            )
+            .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
+            .replace(
+                /((?:password|passwd|pwd|jwt[_ -]?secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|token|secret|mongodb[_ -]?uri)\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&]+)/gi,
+                "$1[REDACTED]"
+            )
+            .replace(/\b(?:re|sk_live|pk_live|rk_live)_[A-Za-z0-9_-]{8,}\b/gi, "[REDACTED_API_KEY]")
+            .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, "[REDACTED_JWT]")
+            .slice(0, 2000);
+    const errorName =
+        error instanceof Error && error.name.trim()
+            ? sanitize(error.name)
+            : "UnknownError";
+    const errorMessage =
+        error instanceof Error
+            ? error.message
+            : typeof error === "string"
+              ? error
+              : "Unknown startup error.";
+
+    console.error("Failed to initialize PrintNAI server.", {
+        errorName,
+        message: sanitize(errorMessage),
+    });
     process.exit(1);
 });
