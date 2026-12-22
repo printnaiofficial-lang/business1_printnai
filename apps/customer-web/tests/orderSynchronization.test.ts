@@ -575,8 +575,8 @@ describe("Dashboard integration", () => {
         assert.match(source, /cleanupSocket\(\)/);
     });
 
-    test("socket disconnect called on unmount", () => {
-        assert.match(source, /socket\.disconnect\(\)/);
+    test("socket lifecycle manager is stopped on unmount", () => {
+        assert.match(source, /stopSocketReconnection\(\)/);
     });
 
     test("periodic interval cleared on unmount", () => {

@@ -11,6 +11,10 @@ import {
 
 } from "react";
 import { io } from "socket.io-client";
+import {
+  bindShopRealtimeSocket,
+  manageSocketReconnection,
+} from "./socketReconnect";
 
 import "./App.css";
 
@@ -642,7 +646,7 @@ function App() {
 
   //* ==========================================================*
 
-  const getToken = () => {
+  function getToken() {
 
     return (
 
@@ -660,7 +664,7 @@ function App() {
 
     );
 
-  };
+  }
   const getOwnerVerificationHeaders = (): Record<string, string> => {
     if (!ownerVerificationToken) {
       throw new Error("Please verify your owner password again.");
@@ -805,7 +809,7 @@ function App() {
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = useCallback(() => {
     localStorage.removeItem("printnai_shop_token");
     localStorage.removeItem("token");
     localStorage.removeItem("accessToken");
@@ -821,7 +825,7 @@ function App() {
     setOrders([]);
     setMessage("");
     setIsAuthenticated(false);
-  };
+  }, []);
 
   //* LOAD SHOP ORDERS*
 
@@ -1005,14 +1009,30 @@ function App() {
   }, [loadOrders]);
 
   useEffect(() => {
-    const token = localStorage.getItem("printnai_token");
+    if (!isAuthenticated) return;
+    const readSocketToken = () =>
+      localStorage.getItem("printnai_shop_token") ||
+      localStorage.getItem("token") ||
+      localStorage.getItem("accessToken") ||
+      "";
+    const token = readSocketToken();
     if (!token) return;
-    const socket = io(API_BASE, { auth: { token }, withCredentials: false });
-    socket.on("connect", () => socket.emit("join:shop"));
-    socket.on("order:payment-claim-submitted", () => { void loadOrders(); });
-    socket.on("order:status-updated", () => { void loadOrders(); });
-    return () => { socket.disconnect(); };
-  }, [loadOrders]);
+    const socket = io(API_BASE, {
+      auth: (callback) => callback({ token: readSocketToken() }),
+      withCredentials: false,
+      reconnection: false,
+    });
+    const cleanupShopSocket = bindShopRealtimeSocket(socket, () => { void loadOrders(); });
+    const stopSocketReconnection = manageSocketReconnection(
+      socket,
+      readSocketToken,
+      { onAuthenticationRejected: handleLogout }
+    );
+    return () => {
+      cleanupShopSocket();
+      stopSocketReconnection();
+    };
+  }, [isAuthenticated, loadOrders, handleLogout]);
 
   //* ==========================================================*
 

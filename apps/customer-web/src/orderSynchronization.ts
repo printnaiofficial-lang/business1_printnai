@@ -239,6 +239,7 @@ export type CustomerSocketLike = {
 export type CustomerSocketHandlers = {
     connect: (...args: any[]) => void;
     connectError: (...args: any[]) => void;
+    disconnect?: (...args: any[]) => void;
     statusUpdate: (...args: any[]) => void;
     quoteUpdate: (...args: any[]) => void;
 };
@@ -249,13 +250,31 @@ export function bindCustomerOrderSocket(
 ): () => void {
     socket.on("connect", handlers.connect);
     socket.on("connect_error", handlers.connectError);
+    if (handlers.disconnect) socket.on("disconnect", handlers.disconnect);
     socket.on("order:status-updated", handlers.statusUpdate);
     socket.on("order:quote-updated", handlers.quoteUpdate);
 
     return () => {
         socket.off("connect", handlers.connect);
         socket.off("connect_error", handlers.connectError);
+        if (handlers.disconnect) socket.off("disconnect", handlers.disconnect);
         socket.off("order:status-updated", handlers.statusUpdate);
         socket.off("order:quote-updated", handlers.quoteUpdate);
     };
+}
+
+export interface CustomerRoomSocketLike {
+    emit(event: string, payload: string): unknown;
+}
+
+export function joinCustomerOrderRooms(
+    socket: CustomerRoomSocketLike,
+    orderIds: string[],
+    joinedOrderIds: Set<string>
+): void {
+    for (const orderId of orderIds) {
+        if (joinedOrderIds.has(orderId)) continue;
+        joinedOrderIds.add(orderId);
+        socket.emit("join:order", orderId);
+    }
 }

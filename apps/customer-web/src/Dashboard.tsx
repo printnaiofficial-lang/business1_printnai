@@ -3,10 +3,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { io } from "socket.io-client";
 import { API_BASE_URL, apiRequest, createCustomerOrder } from "./api";
 import type { Socket } from "socket.io-client";
+import { manageSocketReconnection } from "./socketReconnect";
 import AccountSettings from "./components/AccountSettings";
 import {
     beginSynchronization,
     bindCustomerOrderSocket,
+    joinCustomerOrderRooms,
     captureRevision,
     consumeFollowUp,
     consumeSynchronizationFollowUp,
@@ -198,6 +200,7 @@ function isValidPageRange(
 
 function Dashboard({ onLogout }: DashboardProps) {
     const socketRef = useRef<Socket | null>(null);
+    const joinedOrderIdsRef = useRef(new Set<string>());
     const orderSubmissionRef = useRef<{
         fingerprint: string;
         key: string;
@@ -608,8 +611,9 @@ function Dashboard({ onLogout }: DashboardProps) {
         mountedRef.current = true;
 
         const socket = io(API_BASE_URL, {
-            auth: { token },
+            auth: (callback) => callback({ token: localStorage.getItem("printnai_token") ?? "" }),
             withCredentials: false,
+            reconnection: false,
         });
 
         socketRef.current = socket;
@@ -623,6 +627,7 @@ function Dashboard({ onLogout }: DashboardProps) {
 
         const handleConnect = () => {
             if (!mountedRef.current) return;
+            joinedOrderIdsRef.current.clear();
             console.log("PrintNAI live connection established:", socket.id);
             setSocketConnected(true);
             void loadOrders(false);
@@ -631,6 +636,12 @@ function Dashboard({ onLogout }: DashboardProps) {
         const handleConnectError = (err: Error) => {
             if (!mountedRef.current) return;
             console.error("Socket connection error:", err.message);
+            setSocketConnected(false);
+        };
+
+        const handleDisconnect = () => {
+            if (!mountedRef.current) return;
+            joinedOrderIdsRef.current.clear();
             setSocketConnected(false);
         };
 
@@ -708,25 +719,33 @@ function Dashboard({ onLogout }: DashboardProps) {
         const cleanupSocket = bindCustomerOrderSocket(socket, {
             connect: handleConnect,
             connectError: handleConnectError,
+            disconnect: handleDisconnect,
             statusUpdate: handleStatusUpdate,
             quoteUpdate: handleQuoteUpdate,
         });
+        const stopSocketReconnection = manageSocketReconnection(
+            socket,
+            () => localStorage.getItem("printnai_token") ?? "",
+            { onAuthenticationRejected: onLogout }
+        );
 
         return () => {
             mountedRef.current = false;
             cleanupSocket();
-            socket.disconnect();
+            stopSocketReconnection();
             socketRef.current = null;
         };
-    }, [loadOrders]);
+    }, [loadOrders, onLogout]);
     useEffect(() => {
         if (!socketConnected || !socketRef.current) {
             return;
         }
 
-        orders.forEach((order) => {
-            socketRef.current?.emit("join:order", String(order.id));
-        });
+        joinCustomerOrderRooms(
+            socketRef.current,
+            orders.map((order) => String(order.id)),
+            joinedOrderIdsRef.current
+        );
     }, [orders, socketConnected]);
 
     useEffect(() => {
