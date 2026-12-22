@@ -33,8 +33,20 @@ after(() => {
     }
 });
 
-function createToken(userId: string, role: string): string {
-    return jwt.sign({ userId, role }, testSecret, { expiresIn: "15m" });
+function createToken(
+    userId: string,
+    role: string,
+    tokenVersion = 0
+): string {
+    return jwt.sign(
+        {
+            userId,
+            role,
+            ...(tokenVersion > 0 ? { tokenVersion } : {}),
+        },
+        testSecret,
+        { expiresIn: "15m" }
+    );
 }
 
 function signHs256PayloadJson(
@@ -232,11 +244,17 @@ test("authentication rejects expired access tokens", async () => {
     assert.equal(lookupCalled, false);
 });
 
-function userRecord(userId: string, role: string, isActive = true) {
+function userRecord(
+    userId: string,
+    role: string,
+    isActive = true,
+    tokenVersion = 0
+) {
     return {
         _id: { toString: () => userId },
         role,
         isActive,
+        tokenVersion,
     };
 }
 
@@ -304,6 +322,22 @@ test("rejects a token when the current database role differs", async () => {
     );
 
     assert.equal(identity, null);
+});
+
+test("password reset token versions revoke old JWTs and preserve newly issued JWTs", async () => {
+    const oldToken = createToken("user-1", "customer");
+    const oldIdentity = await resolveAuthenticatedToken(
+        oldToken,
+        async () => userRecord("user-1", "customer", true, 1)
+    );
+    assert.equal(oldIdentity, null);
+
+    const newToken = createToken("user-1", "customer", 1);
+    const newIdentity = await resolveAuthenticatedToken(
+        newToken,
+        async () => userRecord("user-1", "customer", true, 1)
+    );
+    assert.deepEqual(newIdentity, { userId: "user-1", role: "customer" });
 });
 
 test("rejects an invalid token", async () => {

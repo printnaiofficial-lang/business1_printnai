@@ -1,5 +1,6 @@
 import { resolveAuthenticatedToken } from "../middleware/auth.js";
 import { Order } from "../models/Order.js";
+import { Shop } from "../models/Shop.js";
 
 interface SocketIdentity {
     userId: string;
@@ -18,6 +19,12 @@ interface RoomSocket {
 }
 
 interface SocketRoomServer {
+    in(room: string): {
+        fetchSockets(): Promise<RoomSocket[]>;
+    };
+}
+
+interface ShopRoomSocketServer {
     in(room: string): {
         fetchSockets(): Promise<RoomSocket[]>;
     };
@@ -63,6 +70,38 @@ async function findCurrentOrderCustomer(
     return order
         ? { customerId: order.customer_id.toString() }
         : null;
+}
+
+async function isCurrentShopOwner(shopId: string, userId: string): Promise<boolean> {
+    return Boolean(await Shop.findOne({ _id: shopId, owner_id: userId }).select("_id").maxTimeMS(5000));
+}
+
+export async function emitToAuthorizedShopRoom(
+    io: ShopRoomSocketServer,
+    shopId: string,
+    eventName: string,
+    payload: Record<string, unknown>,
+    resolveToken: TokenResolver = resolveAuthenticatedToken,
+    ownsShop: (shopId: string, userId: string) => Promise<boolean> = isCurrentShopOwner
+): Promise<void> {
+    const roomName = `shop:${shopId}`;
+    const sockets = await io.in(roomName).fetchSockets();
+    for (const socket of sockets) {
+        try {
+            const token = socket.handshake.auth?.token;
+            const user = typeof token === "string" ? await resolveToken(token) : null;
+            if (!user || user.role !== "shop_owner" || !(await ownsShop(shopId, user.userId))) {
+                await socket.leave(roomName);
+                socket.disconnect(true);
+                continue;
+            }
+            socket.emit(eventName, payload);
+        } catch (error) {
+            console.error("Shop room authorization error:", error);
+            await socket.leave(roomName);
+            socket.disconnect(true);
+        }
+    }
 }
 
 export async function authorizeCustomerOrderRoom(

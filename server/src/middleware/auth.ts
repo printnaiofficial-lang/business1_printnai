@@ -19,6 +19,7 @@ interface AuthenticatedUser {
     _id: { toString(): string };
     role: string;
     isActive: boolean;
+    tokenVersion?: number;
 }
 
 type UserLookup = (userId: string) => Promise<AuthenticatedUser | null>;
@@ -28,7 +29,7 @@ async function findAuthenticatedUser(
 ): Promise<AuthenticatedUser | null> {
     return User.findById(userId)
         .maxTimeMS(AUTH_QUERY_MAX_TIME_MS)
-        .select("role isActive");
+        .select("role isActive tokenVersion");
 }
 
 export async function resolveAuthenticatedToken(
@@ -46,13 +47,21 @@ export async function resolveAuthenticatedToken(
         typeof decoded === "string" ||
         typeof decoded.userId !== "string" ||
         typeof decoded.role !== "string" ||
+        (decoded.tokenVersion !== undefined &&
+            (!Number.isSafeInteger(decoded.tokenVersion) ||
+                decoded.tokenVersion < 0)) ||
         decoded.purpose !== undefined
     ) {
         return null;
     }
 
     const user = await findUser(decoded.userId);
-    if (!user || !user.isActive || user.role !== decoded.role) {
+    if (
+        !user ||
+        !user.isActive ||
+        user.role !== decoded.role ||
+        (user.tokenVersion ?? 0) !== (decoded.tokenVersion ?? 0)
+    ) {
         return null;
     }
 

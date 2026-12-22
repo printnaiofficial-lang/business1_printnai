@@ -31,6 +31,13 @@ import orderRoutes from "./routes/orders.js";
 import shopRoutes from "./routes/shops.js";
 import shopOrderRoutes from "./routes/shop.js";
 import { Shop } from "./models/Shop.js";
+import { startPasswordResetOutboxWorker } from "./services/passwordResetOutbox.js";
+import { verifyPasswordResetIndexes } from "./services/passwordResetIndexes.js";
+import {
+    createSocketAuthorizationHealth,
+    socketUserRoom,
+    startTokenVersionRevocation,
+} from "./services/socketSessionRevocation.js";
 
 const corsAllowedOrigins = parseCorsAllowedOrigins(
     process.env.CORS_ALLOWED_ORIGINS,
@@ -48,12 +55,16 @@ const io = new Server(httpServer, {
     ...createSocketOriginOptions(corsAllowedOrigins),
 });
 const socketAbuseProtection = new SocketAbuseProtection();
+const socketAuthorizationHealth = createSocketAuthorizationHealth();
 
 // Make Socket.io accessible inside Express routes
 app.set("io", io);
 
 // JWT authentication for Socket.io
 io.use(async (socket, next) => {
+    if (!socketAuthorizationHealth.isHealthy()) {
+        return next(new Error("Socket authorization is temporarily unavailable."));
+    }
     if (!socketAbuseProtection.allowConnection(socket.handshake.address)) {
         return next(new Error("Too many connection attempts. Try again later."));
     }
@@ -134,6 +145,10 @@ app.get("/api/test", (_req, res) => {
 
 // Socket.io connection
 io.on("connection", (socket) => {
+    const authenticatedUserId = typeof socket.data.userId === "string" ? socket.data.userId : "";
+    if (authenticatedUserId) {
+        void Promise.resolve(socket.join(socketUserRoom(authenticatedUserId))).catch(() => socket.disconnect(true));
+    }
     console.log(
         "Authenticated socket connected:",
         socket.data.userId
@@ -146,6 +161,11 @@ io.on("connection", (socket) => {
             return;
         }
         try {
+            const currentUser = await resolveAuthenticatedToken(String(socket.handshake.auth?.token ?? ""));
+            if (!currentUser || currentUser.userId !== userId || currentUser.role !== "shop_owner") {
+                socket.disconnect(true);
+                return;
+            }
             const shop = await Shop.findOne({ owner_id: userId }).select("_id").maxTimeMS(5000);
             if (!shop) {
                 socket.emit("shop:error", { message: "Shop not found" });
@@ -246,6 +266,9 @@ io.on("connection", (socket) => {
 async function startServer() {
     try {
         await connectDatabase();
+        await verifyPasswordResetIndexes();
+        startTokenVersionRevocation(io, socketAuthorizationHealth);
+        startPasswordResetOutboxWorker();
 
 
 

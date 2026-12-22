@@ -15,3 +15,13 @@ test("User schema declares a unique sparse googleId index", () => {
     assert.equal(googleIdIndex[1].unique, true);
     assert.equal(googleIdIndex[1].sparse, true);
 });
+
+test("User schema defaults token versions for compatibility with existing sessions", () => {
+    const user = new User({
+        name: "Customer",
+        email: "customer@example.test",
+        passwordHash: "test-hash",
+    });
+
+    assert.equal(user.tokenVersion, 0);
+});

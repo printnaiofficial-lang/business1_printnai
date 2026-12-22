@@ -77,9 +77,17 @@ export async function comparePassword(
     return bcrypt.compare(password, passwordHash);
 }
 
-export function createToken(userId: string, role: string): string {
+export function createToken(
+    userId: string,
+    role: string,
+    tokenVersion = 0
+): string {
     return jwt.sign(
-        { userId, role },
+        {
+            userId,
+            role,
+            ...(tokenVersion > 0 ? { tokenVersion } : {}),
+        },
         JWT_SECRET,
         { algorithm: JWT_ALGORITHM, expiresIn: "15m" }
     );

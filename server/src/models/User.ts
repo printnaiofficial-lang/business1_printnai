@@ -12,6 +12,7 @@ export interface IUser extends Document {
     phone?: string;
     passwordHash: string;
     googleId?: string;
+    tokenVersion: number;
     role: UserRole;
     isActive: boolean;
     createdAt: Date;
@@ -48,6 +49,13 @@ const userSchema = new Schema<IUser>(
             type: String,
             unique: true,
             sparse: true,
+        },
+
+        tokenVersion: {
+            type: Number,
+            required: true,
+            default: 0,
+            min: 0,
         },
 
         role: {

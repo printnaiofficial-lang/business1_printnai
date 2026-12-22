@@ -11,6 +11,8 @@
     "test": "node scripts/run-backend-tests.mjs",
     "test:unit": "node scripts/run-backend-tests.mjs",
     "test:focused": "tsx --test",
+    "password-reset:indexes:verify": "node scripts/password-reset-indexes.mjs --verify",
+    "password-reset:indexes:apply": "node scripts/password-reset-indexes.mjs --apply",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

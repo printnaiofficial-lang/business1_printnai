@@ -1,4 +1,5 @@
 import { Router } from "express";
+import mongoose from "mongoose";
 import { randomBytes } from "node:crypto";
 import { OAuth2Client } from "google-auth-library";
 
@@ -6,6 +7,8 @@ import { authenticate } from "../middleware/auth.js";
 import type { AuthRequest } from "../middleware/auth.js";
 import { User } from "../models/User.js";
 import type { IUser } from "../models/User.js";
+import { PasswordReset } from "../models/PasswordReset.js";
+import { PasswordResetOutbox } from "../models/PasswordResetOutbox.js";
 import { Shop } from "../models/Shop.js";
 import { recordAdminActivity } from "../services/adminActivityLog.js";
 import {
@@ -20,6 +23,26 @@ import {
     createRateLimitMiddleware,
     requestIpKey,
 } from "../utils/rateLimit.js";
+import { createSharedPasswordResetRateLimit } from "../utils/sharedPasswordResetRateLimit.js";
+import { runPasswordResetTransaction } from "../services/passwordResetTransaction.js";
+import { completePasswordResetTransaction } from "../services/completePasswordReset.js";
+import {
+    generatePasswordResetCode,
+    generatePasswordResetSalt,
+    generatePasswordResetToken,
+    hashPasswordResetCode,
+    hashPasswordResetToken,
+    isPasswordResetConfigured,
+    isPasswordResetPepperConfigured,
+    normalizeResetEmail,
+    passwordResetCodeMatches,
+    passwordResetEmailRateLimitKey,
+    PASSWORD_RESET_AUTH_TTL_MS,
+    PASSWORD_RESET_CODE_TTL_MS,
+    PASSWORD_RESET_MAX_ATTEMPTS,
+    encryptPasswordResetCode,
+    enforceMinimumPasswordResetResponseDuration,
+} from "../services/passwordReset.js";
 
 
 const router = Router();
@@ -47,6 +70,29 @@ const googleCustomerLinkRateLimit = createRateLimitMiddleware([
     { limit: 5, windowMs: 15 * 60_000, key: authenticatedUserAndIpKey },
     { limit: 10, windowMs: 15 * 60_000, key: requestIpKey },
 ]);
+const passwordResetRequestRateLimit = createSharedPasswordResetRateLimit([
+    { limit: 3, windowMs: 15 * 60_000, key: passwordResetEmailRateLimitKey },
+    { limit: 10, windowMs: 15 * 60_000, key: requestIpKey },
+]);
+const passwordResetVerificationRateLimit = createSharedPasswordResetRateLimit([
+    {
+        limit: 5,
+        windowMs: 15 * 60_000,
+        key: (req) => `password-reset-verify:${passwordResetEmailRateLimitKey(req)}`,
+    },
+    { limit: 20, windowMs: 15 * 60_000, key: requestIpKey },
+]);
+const passwordResetCompletionRateLimit = createSharedPasswordResetRateLimit([
+    {
+        limit: 5,
+        windowMs: 15 * 60_000,
+        key: (req) =>
+            `password-reset-completion:${String((req.body as Record<string, unknown> | undefined)?.resetToken ?? "")}`,
+    },
+    { limit: 10, windowMs: 15 * 60_000, key: requestIpKey },
+]);
+const PASSWORD_RESET_REQUEST_MESSAGE =
+    "If this address matches an eligible account, a code may be delivered. We cannot confirm delivery; if you do not receive one, try again later.";
 const securityTestModeRequested =
     process.env.SECURITY_TEST_ENABLED !== undefined ||
     process.env.NODE_ENV === "test";
@@ -144,6 +190,73 @@ async function resolveGoogleCustomer(
 
         throw new GoogleCustomerAccountConflict();
     }
+}
+
+async function issuePasswordResetCode(
+    user?: Pick<IUser, "_id" | "email">
+): Promise<void> {
+    if (!user) {
+        const session = await User.startSession();
+        await runPasswordResetTransaction(session, async () => {
+            await PasswordReset.findOne({ userId: new mongoose.Types.ObjectId() }).session(session);
+        });
+        return;
+    }
+    const userId = user._id.toString();
+    const code = generatePasswordResetCode();
+    const codeSalt = generatePasswordResetSalt();
+    const codeHash = hashPasswordResetCode(userId, codeSalt, code);
+    const expiresAt = new Date(Date.now() + PASSWORD_RESET_CODE_TTL_MS);
+    const session = await User.startSession();
+    await runPasswordResetTransaction(session, async () => {
+            const previous = await PasswordReset.findOne({
+                userId: user._id,
+            }).session(session);
+            if (
+                (previous?.lastRequestedAt &&
+                    Date.now() - previous.lastRequestedAt.getTime() < 60_000) ||
+                (previous?.deliveryLeaseUntil &&
+                    previous.deliveryLeaseUntil.getTime() > Date.now())
+            ) {
+                return;
+            }
+            const generation = (previous?.generation ?? 0) + 1;
+            await PasswordReset.findOneAndUpdate(
+                { userId: user._id, ...(previous ? { generation: previous.generation } : {}) },
+                {
+                    $set: {
+                        userId: user._id,
+                        codeHash,
+                        codeSalt,
+                        attempts: 0,
+                        expiresAt,
+                        generation,
+                        lastRequestedAt: new Date(),
+                    },
+                    $unset: { verifiedAt: "", resetTokenHash: "", consumedAt: "" },
+                },
+                {
+                    upsert: !previous,
+                    returnDocument: "after",
+                    runValidators: true,
+                    setDefaultsOnInsert: true,
+                    session,
+                }
+            );
+            await PasswordResetOutbox.create(
+                [
+                    {
+                        userId: user._id,
+                        generation,
+                        encryptedCode: encryptPasswordResetCode(code),
+                        status: "pending",
+                        attempts: 0,
+                        nextAttemptAt: new Date(),
+                    },
+                ],
+                { session }
+            );
+    });
 }
 
 // ============================================================
@@ -478,7 +591,8 @@ router.post("/login", loginFailureLimit.middleware, async (req, res) => {
         }
         const token = createToken(
             user._id.toString(),
-            user.role
+            user.role,
+            user.tokenVersion ?? 0
         );
 
         return res.status(200).json({
@@ -679,7 +793,8 @@ router.post("/google", googleLoginRateLimit, async (req, res) => {
         // Generate PrintNAI JWT
         const token = createToken(
             user._id.toString(),
-            user.role
+            user.role,
+            user.tokenVersion ?? 0
         );
 
         try {
@@ -806,7 +921,11 @@ router.post(
                 email,
                 name
             );
-            const token = createToken(user._id.toString(), user.role);
+            const token = createToken(
+                user._id.toString(),
+                user.role,
+                user.tokenVersion ?? 0
+            );
 
             return res.status(200).json({
                 success: true,
@@ -992,6 +1111,309 @@ router.post(
             return res.status(500).json({
                 success: false,
                 message: "Google account linking failed. Please try again.",
+            });
+        }
+    }
+);
+
+router.post(
+    "/forgot-password",
+    passwordResetRequestRateLimit,
+    async (req, res) => {
+        const body = req.body;
+        if (
+            typeof body !== "object" ||
+            body === null ||
+            Array.isArray(body) ||
+            Object.keys(body).some((key) => key !== "email")
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "A valid email address is required.",
+            });
+        }
+
+        const rawEmail = (body as Record<string, unknown>).email;
+        const email =
+            typeof rawEmail === "string" ? normalizeResetEmail(rawEmail) : "";
+        if (
+            email.length > 254 ||
+            !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "A valid email address is required.",
+            });
+        }
+
+        if (!isPasswordResetConfigured()) {
+            return res.status(503).json({
+                success: false,
+                message: "Password reset is temporarily unavailable.",
+            });
+        }
+
+        try {
+            const started = Date.now();
+            const user = await User.findOne({
+                email,
+                role: "customer",
+                isActive: true,
+            })
+                .maxTimeMS(AUTH_QUERY_MAX_TIME_MS)
+                .select("_id email role isActive");
+
+            await issuePasswordResetCode(user ?? undefined);
+            await new Promise((resolve) =>
+                setTimeout(resolve, Math.max(0, 150 - (Date.now() - started)))
+            );
+            return res.status(202).json({
+                success: true,
+                message: PASSWORD_RESET_REQUEST_MESSAGE,
+            });
+        } catch {
+            console.error("Password reset request processing failed.");
+            return res.status(503).json({
+                success: false,
+                message: "Password reset is temporarily unavailable.",
+            });
+        }
+    }
+);
+
+router.post(
+    "/verify-reset-code",
+    passwordResetVerificationRateLimit,
+    async (req, res) => {
+        const body = req.body;
+        if (
+            typeof body !== "object" ||
+            body === null ||
+            Array.isArray(body) ||
+            Object.keys(body).some((key) => !["email", "code"].includes(key))
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "The reset code is invalid or expired.",
+            });
+        }
+
+        const values = body as Record<string, unknown>;
+        const email =
+            typeof values.email === "string"
+                ? normalizeResetEmail(values.email)
+                : "";
+        const code = typeof values.code === "string" ? values.code.trim() : "";
+        if (
+            email.length > 254 ||
+            !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ||
+            !/^\d{6}$/.test(code)
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "The reset code is invalid or expired.",
+            });
+        }
+
+        if (!isPasswordResetPepperConfigured()) {
+            return res.status(503).json({
+                success: false,
+                message: "Password reset is temporarily unavailable.",
+            });
+        }
+
+        const verificationStartedAt = Date.now();
+        const invalidCodeResponse = async () => {
+            await enforceMinimumPasswordResetResponseDuration(verificationStartedAt);
+            return res.status(400).json({
+                success: false,
+                message: "The reset code is invalid or expired.",
+            });
+        };
+
+        try {
+            const user = await User.findOne({
+                email,
+                role: "customer",
+                isActive: true,
+            })
+                .maxTimeMS(AUTH_QUERY_MAX_TIME_MS)
+                .select("_id");
+
+            if (!user) {
+                return await invalidCodeResponse();
+            }
+
+            const reset = await PasswordReset.findOne({
+                userId: user._id,
+            })
+                .maxTimeMS(AUTH_QUERY_MAX_TIME_MS)
+                .select("+codeHash +codeSalt");
+            const now = new Date();
+            if (
+                !reset ||
+                !reset.codeHash ||
+                !reset.codeSalt ||
+                reset.verifiedAt ||
+                reset.consumedAt ||
+                reset.expiresAt.getTime() <= now.getTime() ||
+                reset.attempts >= PASSWORD_RESET_MAX_ATTEMPTS
+            ) {
+                return await invalidCodeResponse();
+            }
+
+            const userId = user._id.toString();
+            const candidateHash = hashPasswordResetCode(
+                userId,
+                reset.codeSalt,
+                code
+            );
+            if (!passwordResetCodeMatches(reset.codeHash, candidateHash)) {
+                await PasswordReset.updateOne(
+                    {
+                        _id: reset._id,
+                        codeHash: reset.codeHash,
+                        verifiedAt: null,
+                        consumedAt: null,
+                        expiresAt: { $gt: now },
+                        attempts: { $lt: PASSWORD_RESET_MAX_ATTEMPTS },
+                    },
+                    { $inc: { attempts: 1 } }
+                ).maxTimeMS(AUTH_QUERY_MAX_TIME_MS);
+                return await invalidCodeResponse();
+            }
+
+            const resetToken = generatePasswordResetToken();
+            const resetExpiresAt = new Date(
+                Date.now() + PASSWORD_RESET_AUTH_TTL_MS
+            );
+            const verifiedReset = await PasswordReset.findOneAndUpdate(
+                {
+                    _id: reset._id,
+                    codeHash: reset.codeHash,
+                    codeSalt: reset.codeSalt,
+                    verifiedAt: null,
+                    consumedAt: null,
+                    expiresAt: { $gt: now },
+                    attempts: { $lt: PASSWORD_RESET_MAX_ATTEMPTS },
+                },
+                {
+                    $set: {
+                        verifiedAt: now,
+                        resetTokenHash: hashPasswordResetToken(resetToken),
+                        expiresAt: resetExpiresAt,
+                    },
+                    $unset: {
+                        codeHash: "",
+                        codeSalt: "",
+                    },
+                },
+                { returnDocument: "after", runValidators: true }
+            ).maxTimeMS(AUTH_QUERY_MAX_TIME_MS);
+
+            if (!verifiedReset) {
+                return await invalidCodeResponse();
+            }
+
+            return res.status(200).json({
+                success: true,
+                resetToken,
+            });
+        } catch {
+            console.error("Password reset code verification failed.");
+            return res.status(503).json({
+                success: false,
+                message: "Password reset is temporarily unavailable.",
+            });
+        }
+    }
+);
+
+router.post(
+    "/reset-password",
+    passwordResetCompletionRateLimit,
+    async (req, res) => {
+        const body = req.body;
+        if (
+            typeof body !== "object" ||
+            body === null ||
+            Array.isArray(body) ||
+            Object.keys(body).some((key) =>
+                !["resetToken", "password"].includes(key)
+            )
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "The reset authorization or password is invalid.",
+            });
+        }
+
+        const values = body as Record<string, unknown>;
+        const resetToken =
+            typeof values.resetToken === "string" ? values.resetToken : "";
+        const password =
+            typeof values.password === "string" ? values.password : "";
+        if (
+            !/^[A-Za-z0-9_-]{43}$/.test(resetToken) ||
+            password.length < 8 ||
+            Buffer.byteLength(password, "utf8") > 72
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "The reset authorization or password is invalid.",
+            });
+        }
+
+        if (!isPasswordResetPepperConfigured()) {
+            return res.status(503).json({
+                success: false,
+                message: "Password reset is temporarily unavailable.",
+            });
+        }
+
+        try {
+            const tokenHash = hashPasswordResetToken(resetToken);
+            const reset = await PasswordReset.findOne({
+                resetTokenHash: tokenHash,
+                verifiedAt: { $ne: null },
+                consumedAt: null,
+            })
+                .maxTimeMS(AUTH_QUERY_MAX_TIME_MS)
+                .select("+resetTokenHash");
+            const now = new Date();
+            if (
+                !reset ||
+                reset.expiresAt.getTime() <= now.getTime() ||
+                !reset.resetTokenHash
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "The reset authorization is invalid or expired.",
+                });
+            }
+
+            const passwordHash = await hashPassword(password);
+            const changed = await completePasswordResetTransaction(
+                reset._id,
+                tokenHash,
+                passwordHash
+            );
+            if (!changed) {
+                return res.status(400).json({
+                    success: false,
+                    message: "The reset authorization is invalid or expired.",
+                });
+            }
+
+            return res.status(200).json({
+                success: true,
+                message: "Your password has been reset. You can now sign in.",
+            });
+        } catch {
+            console.error("Customer password reset failed.");
+            return res.status(503).json({
+                success: false,
+                message: "Password reset is temporarily unavailable.",
             });
         }
     }

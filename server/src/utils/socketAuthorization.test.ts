@@ -8,6 +8,7 @@ process.env.JWT_SECRET = randomBytes(32).toString("base64url");
 const {
     authorizeCustomerOrderRoom,
     emitToAuthorizedOrderRoom,
+    emitToAuthorizedShopRoom,
     joinRoomIfNotMember,
     joinCustomerOrderRoom,
 } = await import("./socketAuthorization.js");
@@ -47,7 +48,7 @@ function createRoomSocket(token: string) {
 }
 
 function createRoomServer(
-    sockets: ReturnType<typeof createRoomSocket>["socket"][]
+    sockets: Array<ReturnType<typeof createRoomSocket> | ReturnType<typeof createRoomSocket>["socket"]>
 ) {
     const requestedRooms: string[] = [];
 
@@ -57,7 +58,9 @@ function createRoomServer(
                 requestedRooms.push(room);
                 return {
                     async fetchSockets() {
-                        return sockets;
+                        return sockets
+                            .filter((candidate) => !("isDisconnected" in candidate && candidate.isDisconnected()))
+                            .map((candidate) => "socket" in candidate ? candidate.socket : candidate);
                     },
                 };
             },
@@ -65,6 +68,51 @@ function createRoomServer(
         requestedRooms,
     };
 }
+
+test("shop-room delivery revalidates current owner role and shop ownership", async () => {
+    const currentOwner = createRoomSocket("current-owner-token");
+    const staleOwner = createRoomSocket("stale-owner-token");
+    const wrongRole = createRoomSocket("customer-token");
+    const { io, requestedRooms } = createRoomServer([currentOwner, staleOwner, wrongRole]);
+    const payload = { orderId: "order-1", status: "confirmed" };
+
+    await emitToAuthorizedShopRoom(
+        io,
+        "shop-1",
+        "order:status-updated",
+        payload,
+        async (token): Promise<TestUser> => {
+            if (token === "current-owner-token") return { userId: "owner-1", role: "shop_owner" };
+            if (token === "stale-owner-token") return null;
+            return { userId: "customer-1", role: "customer" };
+        },
+        async (shopId, userId) => shopId === "shop-1" && userId === "owner-1"
+    );
+
+    assert.deepEqual(requestedRooms, ["shop:shop-1"]);
+    assert.deepEqual(currentOwner.emissions, [{ event: "order:status-updated", payload }]);
+    assert.deepEqual(staleOwner.emissions, []);
+    assert.deepEqual(wrongRole.emissions, []);
+    assert.equal(staleOwner.isDisconnected(), true);
+    assert.equal(wrongRole.isDisconnected(), true);
+});
+
+test("shop-room delivery emits nothing to a socket disconnected during watcher outage", async () => {
+    const staleOwner = createRoomSocket("owner-token");
+    staleOwner.socket.disconnect();
+    const { io } = createRoomServer([staleOwner]);
+
+    await emitToAuthorizedShopRoom(
+        io,
+        "shop-1",
+        "order:payment-claim-submitted",
+        { orderId: "order-1" },
+        async () => ({ userId: "owner-1", role: "shop_owner" }),
+        async () => true
+    );
+
+    assert.deepEqual(staleOwner.emissions, []);
+});
 
 test("customer is authorized to join their own order room", async () => {
     const lookupFilters: Array<{ orderId: string; userId: string }> = [];

@@ -20,7 +20,10 @@ import {
     AuthRequest,
 } from "../middleware/auth.js";
 import { findFileOwnedByUser } from "../utils/fileAuthorization.js";
-import { emitToAuthorizedOrderRoom } from "../utils/socketAuthorization.js";
+import {
+    emitToAuthorizedOrderRoom,
+    emitToAuthorizedShopRoom,
+} from "../utils/socketAuthorization.js";
 import {
     authenticatedUserKey,
     createRateLimitMiddleware,
@@ -1589,10 +1592,16 @@ router.post(
                 });
             }
 
-            io?.to(`shop:${confirmedOrder.shop_id.toString()}`).emit(
-                "order:status-updated",
-                updateData
-            );
+            if (io) {
+                void emitToAuthorizedShopRoom(
+                    io,
+                    confirmedOrder.shop_id.toString(),
+                    "order:status-updated",
+                    updateData
+                ).catch((error: unknown) => {
+                    console.error("Shop room event delivery failed:", error);
+                });
+            }
 
             return res.json({
                 success: true,
@@ -1914,11 +1923,20 @@ router.post(
                     console.error("Order room event delivery failed:", error);
                 });
             }
-            io?.to(`shop:${updatedOrder.shop_id.toString()}`).emit("order:payment-claim-submitted", {
-                orderId: updatedOrder._id.toString(),
-                orderNumber: updatedOrder.order_number,
-                paymentStatus: updatedOrder.payment_status,
-            });
+            if (io) {
+                void emitToAuthorizedShopRoom(
+                    io,
+                    updatedOrder.shop_id.toString(),
+                    "order:payment-claim-submitted",
+                    {
+                        orderId: updatedOrder._id.toString(),
+                        orderNumber: updatedOrder.order_number,
+                        paymentStatus: updatedOrder.payment_status,
+                    }
+                ).catch((error: unknown) => {
+                    console.error("Shop room event delivery failed:", error);
+                });
+            }
 
             return res.json({
                 success: true,

@@ -1295,15 +1295,60 @@ test("customer registration is limited to five requests per hour per IP", () => 
     assert.ok(retryAfter >= 1 && retryAfter <= 3600);
 });
 
-test("customer login remains compatible with newly registered customer accounts", async () => {
-    const passwordHash = await hashPassword("password-123");
+test("customer login rejects malformed fields before database access", async () => {
+    let lookupCount = 0;
+    const restoreFindOne = replaceMethod(User, "findOne", () => {
+        lookupCount += 1;
+        return queryResult(null, []);
+    });
+
+    try {
+        const missingEmail = await callRouteHandler("/login", {
+            body: { password: "password-123" },
+        });
+        const missingPassword = await callRouteHandler("/login", {
+            body: { email: "customer@example.com" },
+        });
+        const invalidTypes = await callRouteHandler("/login", {
+            body: { email: 123, password: true },
+        });
+
+        assert.deepEqual(
+            [missingEmail.statusCode, missingPassword.statusCode, invalidTypes.statusCode],
+            [400, 400, 400]
+        );
+        assert.equal(lookupCount, 0);
+    } finally {
+        restoreFindOne();
+    }
+});
+
+test("customer login returns the same unauthorized response for an unknown email", async () => {
+    const restoreFindOne = replaceMethod(User, "findOne", () =>
+        queryResult(null, [])
+    );
+
+    try {
+        const response = await callRouteHandler("/login", {
+            body: { email: "missing@example.com", password: "password-123" },
+        });
+
+        assert.equal(response.statusCode, 401);
+        assert.deepEqual(response.body, {
+            success: false,
+            message: "Invalid email or password",
+        });
+    } finally {
+        restoreFindOne();
+    }
+});
+
+test("customer login rejects an incorrect password with a generic unauthorized response", async () => {
+    const passwordHash = await hashPassword("correct-password");
     const restoreFindOne = replaceMethod(User, "findOne", () =>
         queryResult(
             {
                 _id: new mongoose.Types.ObjectId(),
-                name: "Customer",
-                email: "customer@example.com",
-                phone: undefined,
                 role: "customer",
                 isActive: true,
                 passwordHash,
@@ -1314,12 +1359,89 @@ test("customer login remains compatible with newly registered customer accounts"
 
     try {
         const response = await callRouteHandler("/login", {
+            body: { email: "customer@example.com", password: "wrong-password" },
+        });
+
+        assert.equal(response.statusCode, 401);
+        assert.deepEqual(response.body, {
+            success: false,
+            message: "Invalid email or password",
+        });
+    } finally {
+        restoreFindOne();
+    }
+});
+
+test("customer login rejects an inactive account with a generic unauthorized response", async () => {
+    const restoreFindOne = replaceMethod(User, "findOne", () =>
+        queryResult(
+            {
+                _id: new mongoose.Types.ObjectId(),
+                role: "customer",
+                isActive: false,
+                passwordHash: "unused-password-hash",
+            },
+            []
+        )
+    );
+
+    try {
+        const response = await callRouteHandler("/login", {
+            body: { email: "customer@example.com", password: "password-123" },
+        });
+
+        assert.equal(response.statusCode, 401);
+        assert.deepEqual(response.body, {
+            success: false,
+            message: "Invalid email or password",
+        });
+    } finally {
+        restoreFindOne();
+    }
+});
+
+test("customer login works immediately after customer registration", async () => {
+    let createdUser: Record<string, unknown> | null = null;
+    const restoreFindOne = replaceMethod(User, "findOne", () =>
+        queryResult(createdUser, [])
+    );
+    const restoreCreate = replaceMethod(
+        User,
+        "create",
+        async (document: Record<string, unknown>) => {
+            createdUser = {
+                _id: new mongoose.Types.ObjectId(),
+                phone: undefined,
+                ...document,
+            };
+            return createdUser;
+        }
+    );
+
+    try {
+        const registration = await callRouteHandler("/register-customer", {
+            body: {
+                name: "Customer",
+                email: " CUSTOMER@example.com ",
+                password: "password-123",
+            },
+        });
+        const login = await callRouteHandler("/login", {
             body: { email: " CUSTOMER@example.com ", password: "password-123" },
         });
-        assert.equal(response.statusCode, 200);
-        assert.equal((response.body as { user: { role: string } }).user.role, "customer");
-        assert.equal(typeof (response.body as { token?: unknown }).token, "string");
+
+        assert.equal(registration.statusCode, 201);
+        assert.equal(login.statusCode, 200);
+        assert.equal(
+            (login.body as { user: { role: string } }).user.role,
+            "customer"
+        );
+        assert.equal(
+            typeof (login.body as { token?: unknown }).token,
+            "string"
+        );
     } finally {
+        restoreCreate();
         restoreFindOne();
     }
 });
