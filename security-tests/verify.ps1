@@ -26,7 +26,7 @@ function Invoke-IsolatedDockerVerification {
     Assert-ApprovedDockerEndpointEnvironment
 
     $testConfig = & (Join-Path $PSScriptRoot "preflight.ps1") -PassThru
-    $containerName = "printnai-security-test-mongo"
+    $containerName = "printnai-security-test-mongo-rs0"
 
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         throw "Docker CLI is required to verify the dedicated test container."
@@ -66,8 +66,8 @@ function Invoke-IsolatedDockerVerification {
         $container.Name -cne "/$containerName" -or
         $container.Config.Image -cne "mongo:8.0" -or
         -not $container.State.Running -or
-        $container.Config.Labels.'com.printnai.security-test' -cne "printnai-security-tests" -or
-        $container.Config.Labels.'com.docker.compose.project' -cne "printnai-security-tests" -or
+        $container.Config.Labels.'com.printnai.security-test' -cne "printnai-security-tests-rs0" -or
+        $container.Config.Labels.'com.docker.compose.project' -cne "printnai-security-tests-rs0" -or
         $container.Config.Labels.'com.docker.compose.service' -cne "mongodb" -or
         $publishedPorts.Count -ne 1 -or
         $publishedPorts[0].Name -cne "27018/tcp" -or
@@ -93,7 +93,7 @@ function Invoke-IsolatedDockerVerification {
     $databaseResult = & docker exec $containerName `
         mongosh --quiet `
         "mongodb://127.0.0.1:27018/$($testConfig.Database)" `
-        --eval 'print(db.getName()); print(db.runCommand({ ping: 1 }).ok);'
+        --eval 'print(db.getName());print(db.runCommand({ping:1}).ok);print(db.adminCommand({hello:1}).setName||String.fromCharCode());'
     $databaseExitCode = $LASTEXITCODE
     $databaseLines = @(
         $databaseResult |
@@ -102,11 +102,12 @@ function Invoke-IsolatedDockerVerification {
     )
     if (
         $databaseExitCode -ne 0 -or
-        $databaseLines.Count -ne 2 -or
+        $databaseLines.Count -ne 3 -or
         $databaseLines[0] -cne "printnai_security_test" -or
-        $databaseLines[1] -cne "1"
+        $databaseLines[1] -cne "1" -or
+        $databaseLines[2] -cne "rs0"
     ) {
-        throw "The dedicated container did not verify the expected test database."
+        throw "The dedicated container did not verify test database printnai_security_test on replica set rs0."
     }
 
     Write-Output "Verified the dedicated local container and test database."

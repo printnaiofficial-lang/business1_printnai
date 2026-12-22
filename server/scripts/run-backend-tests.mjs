@@ -10,6 +10,7 @@ const tsxLoader = require.resolve("tsx");
 const tsxCli = join(dirname(tsxLoader), "cli.mjs");
 const secureIntegrationTests = new Set([
     "src/routes/orders.idempotency.integration.test.ts",
+    "src/routes/order-transitions.integration.test.ts",
     "src/routes/payment-journey.integration.test.ts",
     "src/services/razorpayPayment.integration.test.ts",
 ]);

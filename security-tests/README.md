@@ -6,16 +6,17 @@ connect to any existing PrintNAI database.
 
 ## Isolation
 
-- The only service is a dedicated MongoDB container named
-  `printnai-security-test-mongo`.
-- Docker Compose uses the isolated project name `printnai-security-tests`.
+- The replica-set service is a dedicated MongoDB container named
+  `printnai-security-test-mongo-rs0`.
+- Docker Compose uses the isolated project name `printnai-security-tests-rs0`.
 - MongoDB listens on port 27018 inside the container and is published only at
   `127.0.0.1:27018` on the host. The existing host port 27017 is not used.
 - The database URI selects only `printnai_security_test`.
-- No host directory or named volume is mounted. Test data remains in the
-  container's writable layer; this setup has no database cleanup command.
+- No host directory or named volume is declared. MongoDB may create anonymous
+  volumes for its data directories. Existing containers and their volumes are
+  never removed by the start or stop scripts.
 - The container has a dedicated label:
-  `com.printnai.security-test=printnai-security-tests`.
+  `com.printnai.security-test=printnai-security-tests-rs0`.
 - The test configuration contains no credentials and is not used by production.
 
 The backend's security-test bootstrap skips dotenv, requires the exact test
@@ -67,7 +68,10 @@ locally.
 
 The verify script confirms the reserved container label, running state,
 loopback-only port binding, local port availability, and a read-only ping to
-the test database from inside that exact container.
+the exact `printnai_security_test` database from inside that container. It
+also confirms that MongoDB reports replica set `rs0`. The start script waits
+for `rs0` to elect a writable primary; the verify script itself does not check
+the writable-primary flag.
 
 ## External-service safeguards
 
@@ -81,21 +85,39 @@ Google ID-token verification is disabled in security-test mode. The `/google`
 login route returns `503` without invoking Google's verifier, and the Google
 client is not constructed. Production verification remains unchanged.
 
-No email, SMS, or notification provider was found. Socket.IO emits only to
-connected clients on this backend instance. No other request-time external API
-calls or scheduled jobs were identified in the inspected server source.
+Password-reset email is sent through the Resend Emails API by the backend
+outbox worker. The worker uses a per-job idempotency key and retries eligible
+jobs; its API key and sender address are server-side configuration. The
+isolated integration launcher supplies a clean child environment that does
+not inherit Resend credentials. This describes the integration in source; it
+does not verify delivery through a live Resend account.
+
+Socket.IO session revocation uses a MongoDB change stream that watches for
+`User.tokenVersion` updates. When monitoring becomes unhealthy, that backend
+instance disconnects its authenticated sockets and rejects new handshakes
+until the watcher recovers. Recovery permits fresh handshakes; it does not
+restore disconnected sockets. Each backend instance monitors the shared
+database independently.
+
+Room access is also checked at the application level. Shop-room joins
+revalidate the current token, shop-owner role, and shop ownership. Customer
+order-room joins validate the current token and order ownership. Before
+protected shop-room or customer order-room events are emitted, recipients are
+revalidated; invalid recipients or authorization lookup failures are removed
+from the room and disconnected.
 
 These are application-level controls, not an operating-system egress
 restriction. Stage 3 network isolation is still required before running the
 API; until then, do not treat the launcher as proof that the process cannot
 reach external services.
 
-## Payment integration and reconciliation
+## Database-backed integration tests and reconciliation
 
 From this directory, run the approved wrappers only after Docker and the
 dedicated database pass verification:
 
 ```powershell
+.\run-order-transitions-integration.ps1
 .\run-payment-reliability-integration.ps1
 .\run-payment-journey-integration.ps1
 .\run-order-idempotency-integration.ps1
@@ -122,7 +144,7 @@ Run:
 ```
 
 It verifies the local Docker endpoint and the container's dedicated label,
-then stops only `printnai-security-test-mongo`. It does not remove the
+then stops only `printnai-security-test-mongo-rs0`. It does not remove the
 container, delete data, stop other services, or remove volumes.
 
 ## Never run for this setup

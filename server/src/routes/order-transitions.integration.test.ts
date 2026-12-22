@@ -32,18 +32,8 @@ test("atomic customer quote and shop fulfillment transitions persist safely in i
     ]);
 
     await connectDatabase();
-    assert.equal(mongoose.connection.host, "127.0.0.1");
-    assert.equal(mongoose.connection.port, 27018);
-    assert.equal(mongoose.connection.db?.databaseName, DATABASE);
-    console.log("PASS MongoDB connection verified at 127.0.0.1:27018/printnai_security_test");
 
     const collection = Order.collection;
-    const existingCollection = await mongoose.connection.db!.listCollections({ name: "orders" }).toArray();
-    assert.equal(existingCollection.length, 1, "Refusing to create or initialize the orders collection");
-    const baselineCount = await collection.countDocuments({});
-    const indexBaseline = canonical(await collection.listIndexes().toArray());
-    console.log(`PASS captured orders collection baseline (${baselineCount} documents; ${indexBaseline.length} indexes)`);
-
     const runId = randomUUID();
     const customerIds = [new mongoose.Types.ObjectId(), new mongoose.Types.ObjectId()];
     const ownerIds = [new mongoose.Types.ObjectId(), new mongoose.Types.ObjectId()];
@@ -58,6 +48,8 @@ test("atomic customer quote and shop fulfillment transitions persist safely in i
     let fixturesStarted = false;
     let server: import("node:http").Server | undefined;
     let cleanupSideEffects = 0;
+    let baselineCount: number | undefined;
+    let indexBaseline: any[] | undefined;
     const originalUpdateOneDescriptor = Object.getOwnPropertyDescriptor(Order, "updateOne");
     const originalUpdateOne = Order.updateOne;
     const restoreUpdateOne = () => {
@@ -81,15 +73,34 @@ test("atomic customer quote and shop fulfillment transitions persist safely in i
                 assert.equal(await Order.countDocuments({ _id: { $in: orderIds } }), 0);
                 assert.equal(await Shop.countDocuments({ _id: { $in: shopIds } }), 0);
                 assert.equal(await User.countDocuments({ _id: { $in: [...customerIds, ...ownerIds] } }), 0);
-                assert.equal(await collection.countDocuments({}), baselineCount, "orders count did not return to its baseline");
-                assert.deepEqual(canonical(await collection.listIndexes().toArray()), indexBaseline, "orders indexes changed during test");
-                console.log("PASS cleanup removed only run-owned fixtures; order count and index baseline restored");
+                if (baselineCount !== undefined) {
+                    assert.equal(await collection.countDocuments({}), baselineCount, "orders count did not return to its baseline");
+                }
+                if (indexBaseline !== undefined) {
+                    assert.deepEqual(canonical(await collection.listIndexes().toArray()), indexBaseline, "orders indexes changed during test");
+                }
+                console.log("PASS cleanup removed only run-owned fixtures; order baseline restored");
             } catch (error) { cleanupErrors.push(error instanceof Error ? error : new Error(String(error))); }
         }
         try { await mongoose.disconnect(); }
         catch (error) { cleanupErrors.push(error instanceof Error ? error : new Error(String(error))); }
         if (cleanupErrors.length) throw new AggregateError(cleanupErrors, "Order transition integration cleanup failed");
     });
+
+    assert.equal(mongoose.connection.host, "127.0.0.1");
+    assert.equal(mongoose.connection.port, 27018);
+    assert.equal(mongoose.connection.db?.databaseName, DATABASE);
+    console.log("PASS MongoDB connection verified at 127.0.0.1:27018/printnai_security_test");
+
+    const existingCollection = await mongoose.connection.db!.listCollections({ name: "orders" }).toArray();
+    assert.ok(existingCollection.length <= 1, "Unexpected duplicate orders collection metadata");
+    if (existingCollection.length === 1) {
+        baselineCount = await collection.countDocuments({});
+        indexBaseline = canonical(await collection.listIndexes().toArray());
+    } else {
+        baselineCount = 0;
+    }
+    console.log(`PASS captured orders collection baseline (${baselineCount} documents; ${indexBaseline?.length ?? 0} indexes)`);
 
     assert.equal(await User.countDocuments({ _id: { $in: [...customerIds, ...ownerIds] } }), 0);
     assert.equal(await Shop.countDocuments({ _id: { $in: shopIds } }), 0);

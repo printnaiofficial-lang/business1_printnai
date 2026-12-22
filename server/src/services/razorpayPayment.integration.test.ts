@@ -13,27 +13,42 @@ import {
 
 const DATABASE = "printnai_security_test";
 
+async function assertRequiredPaymentIndexes(collection: typeof Order.collection) {
+    const indexes = await collection.listIndexes().toArray();
+    const orderNumberIndex = indexes.find((index) => index.name === "order_number_1");
+    const utrIndex = indexes.find((index) => index.name === "payment_claims_utr_unique");
+    assert.ok(orderNumberIndex?.unique === true && orderNumberIndex.key.order_number === 1);
+    assert.ok(
+        utrIndex?.unique === true &&
+        utrIndex.key["payment_claims.utr"] === 1 &&
+        utrIndex.partialFilterExpression?.["payment_claims.utr"]?.$type === "string",
+    );
+}
+
 test("atomic Razorpay confirmation is durable and single-winner in isolated MongoDB", { timeout: 60_000 }, async (t) => {
     assertSecurityTestEnvironment();
     await connectDatabase();
+
+    let cleanupFixtures: () => Promise<void> = async () => {};
+    t.after(async () => {
+        const failures: Error[] = [];
+        try { await cleanupFixtures(); }
+        catch (error) { failures.push(error instanceof Error ? error : new Error(String(error))); }
+        try { await mongoose.disconnect(); }
+        catch (error) { failures.push(error instanceof Error ? error : new Error(String(error))); }
+        if (failures.length) throw new AggregateError(failures, "Razorpay integration cleanup failed");
+    });
+
     assert.equal(mongoose.connection.host, "127.0.0.1");
     assert.equal(mongoose.connection.port, 27018);
     assert.equal(mongoose.connection.db?.databaseName, DATABASE);
 
     const collection = Order.collection;
     const baselineCount = await collection.countDocuments({});
-    const assertUniqueIndexes = async () => {
-        const indexes = await collection.listIndexes().toArray();
-        const orderNumberIndex = indexes.find((index) => index.name === "order_number_1");
-        const utrIndex = indexes.find((index) => index.name === "payment_claims_utr_unique");
-        assert.ok(orderNumberIndex?.unique === true && orderNumberIndex.key.order_number === 1);
-        assert.ok(
-            utrIndex?.unique === true &&
-            utrIndex.key["payment_claims.utr"] === 1 &&
-            utrIndex.partialFilterExpression?.["payment_claims.utr"]?.$type === "string",
-        );
-    };
-    await assertUniqueIndexes();
+    assert.equal(baselineCount, 0, "Refusing to provision indexes on a nonempty isolated orders collection");
+    await Order.createIndexes();
+    await assertRequiredPaymentIndexes(collection);
+
     const id = new mongoose.Types.ObjectId();
     const creationId = new mongoose.Types.ObjectId();
     const runId = randomUUID();
@@ -42,25 +57,17 @@ test("atomic Razorpay confirmation is durable and single-winner in isolated Mong
     const creationOrderNumber = `RP-CREATE-${runId}`;
     let fixtureCreated = false;
 
-    t.after(async () => {
-        const failures: Error[] = [];
+    cleanupFixtures = async () => {
         if (fixtureCreated && mongoose.connection.readyState === 1) {
-            try {
-                await collection.deleteMany({
-                    _id: { $in: [id, creationId] },
-                    order_number: { $in: [orderNumber, creationOrderNumber] },
-                });
-                assert.equal(await collection.countDocuments({ _id: { $in: [id, creationId] } }), 0);
-                assert.equal(await collection.countDocuments({}), baselineCount);
-                await assertUniqueIndexes();
-            } catch (error) {
-                failures.push(error instanceof Error ? error : new Error(String(error)));
-            }
+            await collection.deleteMany({
+                _id: { $in: [id, creationId] },
+                order_number: { $in: [orderNumber, creationOrderNumber] },
+            });
+            assert.equal(await collection.countDocuments({ _id: { $in: [id, creationId] } }), 0);
+            assert.equal(await collection.countDocuments({}), baselineCount);
+            await assertRequiredPaymentIndexes(collection);
         }
-        try { await mongoose.disconnect(); }
-        catch (error) { failures.push(error instanceof Error ? error : new Error(String(error))); }
-        if (failures.length) throw new AggregateError(failures, "Razorpay integration cleanup failed");
-    });
+    };
 
     const orderId = `order_${runId.replaceAll("-", "")}`;
     // Arm exact-ID cleanup before the insert in case its response is uncertain.
@@ -119,24 +126,26 @@ test("atomic Razorpay confirmation is durable and single-winner in isolated Mong
 test("Razorpay order creation claim is durable, single-owner, and fail-closed on uncertainty", { timeout: 60_000 }, async (t) => {
     assertSecurityTestEnvironment();
     await connectDatabase();
+
+    let cleanupFixtures: () => Promise<void> = async () => {};
+    t.after(async () => {
+        const failures: Error[] = [];
+        try { await cleanupFixtures(); }
+        catch (error) { failures.push(error instanceof Error ? error : new Error(String(error))); }
+        try { await mongoose.disconnect(); }
+        catch (error) { failures.push(error instanceof Error ? error : new Error(String(error))); }
+        if (failures.length) throw new AggregateError(failures, "Razorpay creation integration cleanup failed");
+    });
+
     assert.equal(mongoose.connection.host, "127.0.0.1");
     assert.equal(mongoose.connection.port, 27018);
     assert.equal(mongoose.connection.db?.databaseName, DATABASE);
 
     const collection = Order.collection;
     const baselineCount = await collection.countDocuments({});
-    const assertUniqueIndexes = async () => {
-        const indexes = await collection.listIndexes().toArray();
-        const orderNumberIndex = indexes.find((index) => index.name === "order_number_1");
-        const utrIndex = indexes.find((index) => index.name === "payment_claims_utr_unique");
-        assert.ok(orderNumberIndex?.unique === true && orderNumberIndex.key.order_number === 1);
-        assert.ok(
-            utrIndex?.unique === true &&
-            utrIndex.key["payment_claims.utr"] === 1 &&
-            utrIndex.partialFilterExpression?.["payment_claims.utr"]?.$type === "string",
-        );
-    };
-    await assertUniqueIndexes();
+    assert.equal(baselineCount, 0, "Refusing to provision indexes on a nonempty isolated orders collection");
+    await Order.createIndexes();
+    await assertRequiredPaymentIndexes(collection);
 
     const runId = randomUUID().replaceAll("-", "");
     const customerId = new mongoose.Types.ObjectId();
@@ -151,7 +160,7 @@ test("Razorpay order creation claim is durable, single-owner, and fail-closed on
     let providerOperation: Promise<RazorpayOrderCreationResult> | undefined;
     const providerGate = new Promise<void>((resolve) => { releaseProvider = resolve; });
 
-    t.after(async () => {
+    cleanupFixtures = async () => {
         const failures: Error[] = [];
         releaseProvider();
         if (providerOperation) {
@@ -167,16 +176,14 @@ test("Razorpay order creation claim is durable, single-owner, and fail-closed on
                 });
                 assert.equal(await collection.countDocuments({ _id: { $in: fixtures.map((fixture) => fixture._id) } }), 0);
                 assert.equal(await collection.countDocuments({}), baselineCount);
-                await assertUniqueIndexes();
+                await assertRequiredPaymentIndexes(collection);
                 console.log("PASS creation fixture cleanup restored baseline; unique indexes remain intact");
             } catch (error) {
                 failures.push(error instanceof Error ? error : new Error(String(error)));
             }
         }
-        try { await mongoose.disconnect(); }
-        catch (error) { failures.push(error instanceof Error ? error : new Error(String(error))); }
         if (failures.length) throw new AggregateError(failures, "Razorpay creation integration cleanup failed");
-    });
+    };
 
     const fixtureDocuments = fixtures.map((fixture) => ({
         ...fixture,

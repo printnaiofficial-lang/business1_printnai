@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$containerName = "printnai-security-test-mongo"
+$containerName = "printnai-security-test-mongo-rs0"
 
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     throw "Docker CLI is required to stop the dedicated test container."
@@ -40,7 +40,7 @@ if ($containerNames -notcontains $containerName) {
 }
 
 $label = & docker inspect --format '{{index .Config.Labels "com.printnai.security-test"}}' $containerName 2>$null
-if ($LASTEXITCODE -ne 0 -or $label -cne "printnai-security-tests") {
+if ($LASTEXITCODE -ne 0 -or $label -cne "printnai-security-tests-rs0") {
     throw "Container identity could not be confirmed; nothing was stopped."
 }
 

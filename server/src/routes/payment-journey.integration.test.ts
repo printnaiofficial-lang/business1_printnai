@@ -14,10 +14,40 @@ import { assertSecurityTestEnvironment } from "../utils/securityTestEnvironment.
 
 const DATABASE = "printnai_security_test";
 
+async function assertRequiredOrderIndexes(collection: typeof Order.collection) {
+    const indexes = await collection.listIndexes().toArray();
+    const orderNumberIndex = indexes.find((entry) => entry.name === "order_number_1");
+    assert.ok(
+        orderNumberIndex?.unique === true &&
+        orderNumberIndex.key.order_number === 1 &&
+        Object.keys(orderNumberIndex.key).length === 1,
+        "Physical order_number_1 must match the production Order schema.",
+    );
+    const utrIndex = indexes.find((entry) => entry.name === "payment_claims_utr_unique");
+    assert.ok(
+        utrIndex?.unique === true &&
+        utrIndex.key["payment_claims.utr"] === 1 &&
+        Object.keys(utrIndex.key).length === 1 &&
+        utrIndex.partialFilterExpression?.["payment_claims.utr"]?.$type === "string",
+        "Physical payment_claims_utr_unique must match the production Order schema.",
+    );
+}
+
 test("direct UPI claim journey, duplicate protection, rejection retry and approval use isolated MongoDB", { timeout: 90_000 }, async (t) => {
     assertSecurityTestEnvironment();
     const [{ default: ordersRouter }, { default: shopsRouter }, { default: shopOrdersRouter }] = await Promise.all([import("./orders.js"), import("./shops.js"), import("./shop.js")]);
     await connectDatabase();
+
+    let cleanupFixtures: () => Promise<void> = async () => {};
+    t.after(async () => {
+        const cleanupErrors: Error[] = [];
+        try { await cleanupFixtures(); }
+        catch (error) { cleanupErrors.push(error instanceof Error ? error : new Error(String(error))); }
+        try { await mongoose.disconnect(); }
+        catch (error) { cleanupErrors.push(error instanceof Error ? error : new Error(String(error))); }
+        if (cleanupErrors.length) throw new AggregateError(cleanupErrors, "UPI integration cleanup failed");
+    });
+
     assert.equal(mongoose.connection.host, "127.0.0.1");
     assert.equal(mongoose.connection.port, 27018);
     assert.equal(mongoose.connection.db?.databaseName, DATABASE);
@@ -25,19 +55,12 @@ test("direct UPI claim journey, duplicate protection, rejection retry and approv
     const collection = Order.collection;
     const baselineCount = await collection.countDocuments({});
     assert.equal(baselineCount, 0, "Refusing to modify a nonempty isolated orders collection");
+    await Order.createIndexes();
+    await assertRequiredOrderIndexes(collection);
+    console.log("PASS isolated MongoDB has physical Order schema indexes for order number and UTR claims");
+
     const indexProbeIds = [new mongoose.Types.ObjectId(), new mongoose.Types.ObjectId(), new mongoose.Types.ObjectId()];
     let indexProbeWritesStarted = false;
-    let index = (await collection.listIndexes().toArray()).find((entry) => entry.name === "payment_claims_utr_unique");
-    if (!index) {
-        await collection.createIndex(
-            { "payment_claims.utr": 1 },
-            { unique: true, name: "payment_claims_utr_unique", partialFilterExpression: { "payment_claims.utr": { $type: "string" } } },
-        );
-    }
-    index = (await collection.listIndexes().toArray()).find((entry) => entry.name === "payment_claims_utr_unique");
-    assert.ok(index && index.unique === true && index.key["payment_claims.utr"] === 1);
-    assert.equal(index.partialFilterExpression?.["payment_claims.utr"]?.$type, "string");
-    console.log("PASS isolated MongoDB has physical unique payment_claims_utr_unique index");
 
     const runId = randomUUID();
     const customerIds = [new mongoose.Types.ObjectId(), new mongoose.Types.ObjectId()];
@@ -48,7 +71,7 @@ test("direct UPI claim journey, duplicate protection, rejection retry and approv
     let fixturesStarted = false;
     let server: import("node:http").Server | undefined;
 
-    t.after(async () => {
+    cleanupFixtures = async () => {
         const cleanupErrors: Error[] = [];
         if (server?.listening) {
             try { await new Promise<void>((resolve, reject) => server!.close((error?: Error) => error ? reject(error) : resolve())); }
@@ -63,9 +86,7 @@ test("direct UPI claim journey, duplicate protection, rejection retry and approv
                 assert.equal(await collection.countDocuments({}), baselineCount);
                 assert.equal(await Shop.countDocuments({ _id: shopId }), 0);
                 assert.equal(await User.countDocuments({ _id: { $in: [...customerIds, ownerId] } }), 0);
-                const indexes = await collection.listIndexes().toArray();
-                assert.ok(indexes.some((entry) => entry.name === "payment_claims_utr_unique" && entry.unique === true && entry.partialFilterExpression?.["payment_claims.utr"]?.$type === "string"));
-                assert.ok(indexes.some((entry) => entry.name === "order_number_1" && entry.unique === true));
+                await assertRequiredOrderIndexes(collection);
                 console.log("PASS cleanup removed only this test's orders, shop and users; both unique indexes remain");
             } catch (error) { cleanupErrors.push(error instanceof Error ? error : new Error(String(error))); }
         }
@@ -77,10 +98,8 @@ test("direct UPI claim journey, duplicate protection, rejection retry and approv
                 console.log("PASS cleanup removed only unique-index probe documents");
             } catch (error) { cleanupErrors.push(error instanceof Error ? error : new Error(String(error))); }
         }
-        try { await mongoose.disconnect(); }
-        catch (error) { cleanupErrors.push(error instanceof Error ? error : new Error(String(error))); }
         if (cleanupErrors.length) throw new AggregateError(cleanupErrors, "UPI integration cleanup failed");
-    });
+    };
 
     const probeUtr = `INDEX${randomUUID().replaceAll("-", "").slice(0, 20)}`.toUpperCase();
     const rawProbeOrder = (id: mongoose.Types.ObjectId, utr: string) => ({

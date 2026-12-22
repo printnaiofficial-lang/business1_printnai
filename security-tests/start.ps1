@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 $testConfig = & (Join-Path $PSScriptRoot "preflight.ps1") -PassThru
-$containerName = "printnai-security-test-mongo"
+$containerName = "printnai-security-test-mongo-rs0"
 $composeFile = Join-Path $PSScriptRoot "compose.yaml"
 
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
@@ -63,7 +63,7 @@ if ($containerNames -contains $containerName) {
 }
 
 & docker compose `
-    --project-name printnai-security-tests `
+    --project-name printnai-security-tests-rs0 `
     --file $composeFile `
     --env-file $testConfig.ConfigPath `
     config --quiet
@@ -72,7 +72,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 & docker compose `
-    --project-name printnai-security-tests `
+    --project-name printnai-security-tests-rs0 `
     --file $composeFile `
     --env-file $testConfig.ConfigPath `
     up --detach --no-deps mongodb
@@ -80,4 +80,50 @@ if ($LASTEXITCODE -ne 0) {
     throw "The dedicated test container could not be started."
 }
 
-Write-Output "Started only the dedicated container: $containerName"
+$pinged = $false
+for ($attempt = 0; $attempt -lt 30; $attempt += 1) {
+    $pingOutput = & docker exec $containerName `
+        mongosh --quiet `
+        "mongodb://127.0.0.1:27018/admin" `
+        --eval 'print(db.runCommand({ ping: 1 }).ok)' 2>$null
+    if ($LASTEXITCODE -eq 0 -and (($pingOutput -join "").Trim() -eq "1")) {
+        $pinged = $true
+        break
+    }
+    Start-Sleep -Seconds 1
+}
+if (-not $pinged) {
+    throw "The dedicated MongoDB container did not become ready; replica-set initialization was not attempted."
+}
+
+$initializeReplicaSet = 'const hello=db.adminCommand({hello:1});if(hello.setName){if(hello.setName!==String.fromCharCode(114,115,48))quit(20)}else{const result=rs.initiate({_id:String.fromCharCode(114,115,48),members:[{_id:0,host:String.fromCharCode(49,50,55,46,48,46,48,46,49,58,50,55,48,49,56)}]});if(result.ok!==1)quit(21)}'
+$initializeOutput = & docker exec $containerName `
+    mongosh --quiet `
+    "mongodb://127.0.0.1:27018/admin" `
+    --eval $initializeReplicaSet
+if ($LASTEXITCODE -ne 0) {
+    throw "The dedicated MongoDB instance could not be initialized as replica set rs0."
+}
+
+$primaryReady = $false
+for ($attempt = 0; $attempt -lt 30; $attempt += 1) {
+    $helloOutput = & docker exec $containerName `
+        mongosh --quiet `
+        "mongodb://127.0.0.1:27018/admin" `
+        --eval 'const h=db.adminCommand({hello:1});print(h.setName||String.fromCharCode());print(h.isWritablePrimary===true)' 2>$null
+    $helloLines = @($helloOutput | ForEach-Object { $_.Trim() })
+    if ($LASTEXITCODE -eq 0 -and $helloLines.Count -ge 2 -and $helloLines[0] -ceq "rs0" -and $helloLines[1] -ceq "true") {
+        $primaryReady = $true
+        break
+    }
+    Start-Sleep -Seconds 1
+}
+if (-not $primaryReady) {
+    throw "Replica set rs0 did not elect its primary."
+}
+
+& (Join-Path $PSScriptRoot "verify.ps1")
+if ($LASTEXITCODE -ne 0) {
+    throw "The dedicated replica-set verification failed."
+}
+Write-Output "Started only the dedicated rs0 replica-set container: $containerName"

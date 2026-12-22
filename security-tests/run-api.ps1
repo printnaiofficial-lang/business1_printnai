@@ -63,16 +63,16 @@ if (
     Stop-ApiLauncher "the local Docker daemon is unavailable"
 }
 
-$containerJson = & docker inspect printnai-security-test-mongo 2>$null
+$containerJson = & docker inspect printnai-security-test-mongo-rs0 2>$null
 if ($LASTEXITCODE -ne 0) {
     Stop-ApiLauncher "the dedicated MongoDB container is unavailable"
 }
 $container = ($containerJson -join "`n") | ConvertFrom-Json
 if (
-    $container.Name -cne "/printnai-security-test-mongo" -or
+    $container.Name -cne "/printnai-security-test-mongo-rs0" -or
     -not $container.State.Running -or
     $container.Config.Image -cne "mongo:8.0" -or
-    $container.Config.Labels.'com.docker.compose.project' -cne "printnai-security-tests" -or
+    $container.Config.Labels.'com.docker.compose.project' -cne "printnai-security-tests-rs0" -or
     $container.Config.Labels.'com.docker.compose.service' -cne "mongodb"
 ) {
     Stop-ApiLauncher "the MongoDB container identity or running state is unexpected"
@@ -91,6 +91,15 @@ if (
     $mongoBindings[0].HostPort -cne "27018"
 ) {
     Stop-ApiLauncher "the test MongoDB port is not published exclusively at 127.0.0.1:27018"
+}
+
+$replicaResult = & docker exec printnai-security-test-mongo-rs0 `
+    mongosh --quiet `
+    "mongodb://127.0.0.1:27018/printnai_security_test" `
+    --eval 'const h=db.adminCommand({hello:1});print(db.getName());print(h.setName||String.fromCharCode());'
+$replicaLines = @($replicaResult | ForEach-Object { $_.Trim() })
+if ($LASTEXITCODE -ne 0 -or $replicaLines.Count -ne 2 -or $replicaLines[0] -cne "printnai_security_test" -or $replicaLines[1] -cne "rs0") {
+    Stop-ApiLauncher "the dedicated test database or rs0 replica-set identity could not be confirmed"
 }
 
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path

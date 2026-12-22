@@ -33,10 +33,12 @@ npm test
 
 This forwards to the backend workspace. It runs the ordinary TypeScript tests,
 the admin search MongoDB integration test, and the existing MJS test under
-`server/scripts`. It excludes only the three payment/order MongoDB integration
-tests that require the security-test child environment. The admin search test
-remains included and requires the approved isolated local MongoDB described
-above. A failed test returns a nonzero exit code.
+`server/scripts`. The admin search integration test requires the isolated
+MongoDB service described above; the remaining ordinary tests do not require a
+database. The command excludes the four MongoDB integration suites that
+require the security-test child environment. Those tests remain executable
+through their dedicated wrappers below. A failed test returns a nonzero exit
+code.
 
 Run the same ordinary suite from this directory:
 
@@ -46,10 +48,24 @@ npm test
 
 `npm run test:unit` is an explicit alias for this ordinary suite.
 
-Run the security-gated MongoDB suites only through their dedicated wrappers
-from the repository root, after checking `security-tests/README.md`:
+### Complete backend suite
+
+The complete suite includes the ordinary command above and all four
+security-gated integration wrappers. First start and verify the isolated test
+database as described in `security-tests/README.md`, then, from the repository
+root, run:
 
 ```powershell
+.\security-tests\preflight.ps1
+.\security-tests\start.ps1
+.\security-tests\verify.ps1
+```
+
+Run the ordinary tests and all security-gated integration tests:
+
+```powershell
+npm test
+.\security-tests\run-order-transitions-integration.ps1
 .\security-tests\run-order-idempotency-integration.ps1
 .\security-tests\run-payment-journey-integration.ps1
 .\security-tests\run-payment-reliability-integration.ps1
@@ -58,6 +74,8 @@ from the repository root, after checking `security-tests/README.md`:
 Each wrapper runs the isolation preflight and container verifier, then launches
 its suite with a clean, allowlisted child environment and a temporary test JWT
 secret. Do not run these integration test files directly with `tsx` or Node.
+After successful testing, the isolated container can be stopped with
+`.\security-tests\stop.ps1`.
 
 Run the read-only reconciliation report through its isolated wrapper:
 

@@ -1,15 +1,15 @@
-name: printnai-security-tests
+name: printnai-security-tests-rs0
 
 services:
   mongodb:
     image: mongo:8.0
-    container_name: printnai-security-test-mongo
+    container_name: printnai-security-test-mongo-rs0
     restart: "no"
-    command: ["mongod", "--bind_ip_all", "--port", "27018"]
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all", "--port", "27018"]
     ports:
       - "127.0.0.1:27018:27018"
     labels:
-      com.printnai.security-test: "printnai-security-tests"
+      com.printnai.security-test: "printnai-security-tests-rs0"
       com.printnai.disposable: "true"
     healthcheck:
       test:

@@ -81,11 +81,6 @@ test(
             import("../auth.js"),
         ]);
 
-        await connectDatabase();
-        assert.equal(mongoose.connection.host, "127.0.0.1");
-        assert.equal(mongoose.connection.port, 27018);
-        assert.equal(mongoose.connection.db?.databaseName, TEST_DATABASE);
-
         const runId = randomUUID();
         const customerIds = [
             new mongoose.Types.ObjectId(),
@@ -108,6 +103,7 @@ test(
         let server: ReturnType<express.Express["listen"]> | undefined;
         let fixtureWritesStarted = false;
 
+        await connectDatabase();
         t.after(async () => {
             const cleanupErrors: Error[] = [];
 
@@ -205,6 +201,14 @@ test(
                 throw new AggregateError(cleanupErrors, "Integration test cleanup failed.");
             }
         });
+
+        assert.equal(mongoose.connection.host, "127.0.0.1");
+        assert.equal(mongoose.connection.port, 27018);
+        assert.equal(mongoose.connection.db?.databaseName, TEST_DATABASE);
+
+        const initialOrders = await Order.countDocuments({});
+        assert.equal(initialOrders, 0, "Refusing to provision indexes on a nonempty isolated orders collection.");
+        await Order.createIndexes();
 
         const currentDatabase = mongoose.connection.db;
         assert.equal(currentDatabase?.databaseName, TEST_DATABASE);
