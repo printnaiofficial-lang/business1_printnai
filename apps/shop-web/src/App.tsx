@@ -1605,7 +1605,10 @@ function App() {
     }
     try {
       setUpdatingOrderId(orderId);
-      const token = localStorage.getItem("printnai_token");
+      const token = getToken();
+      if (!token) {
+        throw new Error("Authentication required. Please log in again.");
+      }
       const response = await fetch(`${API_BASE}/api/shops/orders/${encodeURIComponent(orderId)}/verify-payment`, {
         method: "PATCH",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },

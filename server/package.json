@@ -13,6 +13,7 @@
     "test:focused": "tsx --test",
     "password-reset:indexes:verify": "node scripts/password-reset-indexes.mjs --verify",
     "password-reset:indexes:apply": "node scripts/password-reset-indexes.mjs --apply",
+    "password-reset:indexes:apply-one": "node scripts/password-reset-indexes.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
