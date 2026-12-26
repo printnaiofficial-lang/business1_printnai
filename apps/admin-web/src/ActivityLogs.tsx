@@ -4,7 +4,8 @@ import { AdminApiError, adminFetch } from "./api";
 type ActivityAction =
     | "admin_login"
     | "shop_approved"
-    | "shop_rejected";
+    | "shop_rejected"
+    | "shop_deleted";
 type ActivityActionFilter = "all" | ActivityAction;
 type ActivityTargetType = "authentication" | "shop";
 
@@ -33,12 +34,14 @@ const activityActions: readonly ActivityAction[] = [
     "admin_login",
     "shop_approved",
     "shop_rejected",
+    "shop_deleted",
 ];
 
 const actionLabels: Record<ActivityAction, string> = {
     admin_login: "Admin login",
     shop_approved: "Shop approved",
     shop_rejected: "Shop rejected",
+    shop_deleted: "Shop deleted",
 };
 
 function isActivityAction(value: string): value is ActivityAction {

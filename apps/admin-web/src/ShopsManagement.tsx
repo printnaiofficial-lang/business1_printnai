@@ -49,6 +49,8 @@ function ShopsManagement({ onUnauthorized }: ShopsManagementProps) {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState("");
     const requestController = useRef<AbortController | null>(null);
+    const [deletingId, setDeletingId] = useState<string | null>(null);
+    const [deleteError, setDeleteError] = useState("");
 
     useEffect(() => {
         const timeout = window.setTimeout(() => {
@@ -119,6 +121,35 @@ function ShopsManagement({ onUnauthorized }: ShopsManagementProps) {
         return () => requestController.current?.abort();
     }, [fetchShops]);
 
+    const deleteShop = async (shop: Shop) => {
+        const confirmed = window.confirm(
+            `Delete "${shop.name}"? The owner will no longer be able to sign in. This cannot be undone.`
+        );
+        if (!confirmed) return;
+
+        setDeletingId(shop._id);
+        setDeleteError("");
+        try {
+            await adminFetch(`/admin/shops/${shop._id}`, { method: "DELETE" });
+            await fetchShops();
+        } catch (requestError) {
+            if (
+                requestError instanceof AdminApiError &&
+                (requestError.status === 401 || requestError.status === 403)
+            ) {
+                onUnauthorized();
+                return;
+            }
+            setDeleteError(
+                requestError instanceof Error
+                    ? requestError.message
+                    : "Unable to delete shop"
+            );
+        } finally {
+            setDeletingId(null);
+        }
+    };
+
     return (
         <section className="shops-management" aria-labelledby="shops-title">
             <div className="shops-header">
@@ -188,6 +219,12 @@ function ShopsManagement({ onUnauthorized }: ShopsManagementProps) {
                 </div>
             )}
 
+            {deleteError && (
+                <div className="shops-error" role="alert">
+                    <p>{deleteError}</p>
+                </div>
+            )}
+
             {loading ? (
                 <p className="shops-loading" role="status">Loading shops...</p>
             ) : error ? null : shops.length === 0 ? (
@@ -215,6 +252,7 @@ function ShopsManagement({ onUnauthorized }: ShopsManagementProps) {
                                 <th scope="col">Approval</th>
                                 <th scope="col">Shop status</th>
                                 <th scope="col">Registered</th>
+                                <th scope="col">Actions</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -260,6 +298,17 @@ function ShopsManagement({ onUnauthorized }: ShopsManagementProps) {
                                             {shop.createdAt
                                                 ? new Date(shop.createdAt).toLocaleDateString()
                                                 : "Not available"}
+                                        </td>
+                                        <td data-label="Actions">
+                                            <button
+                                                className="secondary-button"
+                                                type="button"
+                                                style={{ color: "#b91c1c" }}
+                                                disabled={deletingId !== null}
+                                                onClick={() => void deleteShop(shop)}
+                                            >
+                                                {deletingId === shop._id ? "Deleting..." : "Delete"}
+                                            </button>
                                         </td>
                                     </tr>
                                 );

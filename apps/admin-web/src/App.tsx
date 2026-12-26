@@ -57,6 +57,7 @@ const recentActivityActionLabels: Record<string, string> = {
   admin_login: "Admin login",
   shop_approved: "Shop approved",
   shop_rejected: "Shop rejected",
+  shop_deleted: "Shop deleted",
 };
 
 function RecentActivity({ onUnauthorized }: { onUnauthorized: () => void }) {

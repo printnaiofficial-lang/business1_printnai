@@ -4,6 +4,7 @@ export const ADMIN_ACTIVITY_ACTIONS = [
     "admin_login",
     "shop_approved",
     "shop_rejected",
+    "shop_deleted",
 ] as const;
 
 export type AdminActivityAction = (typeof ADMIN_ACTIVITY_ACTIONS)[number];

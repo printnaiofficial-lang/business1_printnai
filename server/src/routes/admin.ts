@@ -1419,6 +1419,107 @@ router.patch(
     }
 );
 
+/* DELETE: Remove a shop. Order history is kept. */
+router.delete(
+    "/shops/:id",
+    authenticate,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+        const shopId = String(req.params.id);
+        const adminId = req.user?.userId;
+
+        if (!mongoose.Types.ObjectId.isValid(shopId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid shop ID",
+            });
+        }
+        if (!adminId || !mongoose.Types.ObjectId.isValid(adminId)) {
+            return res.status(401).json({
+                success: false,
+                message: "Authentication required",
+            });
+        }
+
+        try {
+            const session = await mongoose.startSession();
+            let outcome: "deleted" | "not-found" | "active-orders" = "not-found";
+
+            try {
+                await session.withTransaction(async () => {
+                    outcome = "not-found";
+                    const shop = await Shop.findById(shopId).session(session);
+                    if (!shop) return;
+
+                    const activeOrder = await Order.exists({
+                        shop_id: shop._id,
+                        status: { $nin: ["collected", "cancelled", "rejected", "failed"] },
+                    }).session(session);
+                    if (activeOrder) {
+                        outcome = "active-orders";
+                        return;
+                    }
+
+                    await shop.deleteOne({ session });
+
+                    // Block the owner's login and revoke existing sessions.
+                    if (
+                        shop.owner_id &&
+                        !(await Shop.exists({ owner_id: shop.owner_id }).session(session))
+                    ) {
+                        await User.updateOne(
+                            { _id: shop.owner_id, role: "shop_owner" },
+                            { $set: { isActive: false }, $inc: { tokenVersion: 1 } },
+                            { session }
+                        );
+                    }
+
+                    await recordAdminActivity(
+                        {
+                            adminId,
+                            action: "shop_deleted",
+                            description: "Deleted shop",
+                            targetType: "shop",
+                            targetId: shop._id.toString(),
+                        },
+                        session
+                    );
+                    outcome = "deleted";
+                });
+            } finally {
+                await session.endSession();
+            }
+
+            const result = outcome as "deleted" | "not-found" | "active-orders";
+            if (result === "not-found") {
+                return res.status(404).json({
+                    success: false,
+                    message: "Shop not found",
+                });
+            }
+            if (result === "active-orders") {
+                return res.status(409).json({
+                    success: false,
+                    message: "This shop has unfinished orders. Complete or reject them before deleting it.",
+                });
+            }
+            return res.status(200).json({
+                success: true,
+                message: "Shop deleted",
+            });
+        } catch (error) {
+            console.error(
+                "Shop deletion failed:",
+                error instanceof Error ? error.name : "Unknown error"
+            );
+            return res.status(500).json({
+                success: false,
+                message: "Unable to delete shop",
+            });
+        }
+    }
+);
+
 /* PATCH: Reject a pending shop */
 router.patch(
     "/shops/:id/reject",
